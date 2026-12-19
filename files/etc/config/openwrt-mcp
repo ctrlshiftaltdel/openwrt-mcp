@@ -5,20 +5,34 @@ config server
 	option listen '127.0.0.1:8730'
 	option audit '/etc/openwrt-mcp/audit.jsonl'
 	option audit_max_mb '16'
+	option audit_generations '3'
+	# Approval ticket lifetime in seconds (default 120).
+	option approval_ttl '120'
+	# Arbitrary command execution (exec tool) is disabled by default.
+	option allow_exec '0'
+	# Concurrency and request body limits for resource-constrained routers.
+	option max_concurrent '8'
+	option max_body_bytes '262144'
 
 # No policies by default: every gated tool is denied until you grant it.
 # ubus_list is the one exception -- introspection is always permitted, so an agent
 # can discover what the router offers before asking for anything.
 #
-# Grant with, for example:
-#   openwrt-mcp readonly inspector 30d
+# Level 1 (Observer / Read-Only):
+#   openwrt-mcp observer inspector 30d
 #
+# Level 2 (Operator / Scoped Config Management with approval + auto-rollback):
+#   openwrt-mcp operator ops 7d
+#
+# Level 3 (Administrator / Short-lived explicit grant, disabled by default):
 # config policy
-#	option client       'claude-code'
-#	list   tools        'ubus_call'
-#	list   tools        'logread'
+#	option client       'admin-session'
+#	option profile      'admin'
+#	list   tools        'uci_apply'
+#	list   tools        'uci_confirm'
 #	list   scopes       'network.*'
-#	list   scopes       'iwinfo.*'
-#	option max_per_min  '60'
-#	option expires      '2026-12-31'
-#	option enabled      '1'
+#	list   mfa_tools    '*'
+#	option mfa_window   '15m'
+#	option max_per_min  '30'
+#	option expires      '2026-12-31T23:59:59Z'
+#	option enabled      '0'

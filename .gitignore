@@ -4,6 +4,12 @@
 /openwrt-mcp
 /openwrt-mcp.*
 /*.ipk
+/*.apk
+/*.tar.gz
+/SHA256SUMS
+/dist
+/.temp
+/temp
 
 # docs/screenshot.js needs puppeteer-core; it is a tool for regenerating an image, not a
 # dependency of the daemon, so it is installed on demand rather than declared.

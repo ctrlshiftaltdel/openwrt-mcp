@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"strings"
@@ -14,11 +15,13 @@ import (
 //
 // Note the deliberate omission of a bare "key": keyId / publicKey / pubkey are safe
 // identifiers and redacting them would make the log useless for debugging. The
-// router-specific additions over Haven's list are psk, wgkey and private_key.
+// router-specific additions over Haven's list are psk, wgkey, private_key, preshared_key,
+// auth_secret, and privkey.
 var secretKeySubstrings = []string{
 	"password", "passwd", "secret", "token", "credential",
-	"apikey", "api_key", "privatekey", "private_key", "passphrase",
-	"psk", "wgkey", "encryption_key",
+	"apikey", "api_key", "privatekey", "private_key", "privkey",
+	"passphrase", "psk", "wgkey", "encryption_key", "preshared_key",
+	"auth_secret", "client_secret", "bearer",
 }
 
 const redacted = "<redacted>"
@@ -56,6 +59,66 @@ func isSecretKey(k string) bool {
 	return false
 }
 
+// isSecretUCIOption checks whether a UCI option name holds credential material.
+// Unlike JSON keys, UCI wireless/wireguard/ppp/uhttpd configs frequently name the
+// pre-shared WiFi password or VPN key simply "key" or "key1".."key4".
+func isSecretUCIOption(opt string) bool {
+	lk := strings.ToLower(strings.TrimSpace(opt))
+	if isSecretKey(lk) {
+		return true
+	}
+	switch lk {
+	case "key", "key1", "key2", "key3", "key4", "wpa_psk", "acct_secret", "auth_key", "priv_key":
+		return true
+	}
+	return false
+}
+
+// redactUCIShow scrubs credential values from `uci show` output while keeping
+// section types, option names, and non-sensitive settings intact.
+func redactUCIShow(out string) string {
+	if out == "" {
+		return ""
+	}
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		lhs := line[:eq]
+		parts := strings.Split(lhs, ".")
+		// Only option lines have at least 3 segments: config.section.option=value.
+		if len(parts) < 3 {
+			continue
+		}
+		opt := parts[len(parts)-1]
+		if isSecretUCIOption(opt) {
+			lines[i] = lhs + "='" + redacted + "'"
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// redactLogLine scrubs bearer tokens and inline password/secret assignments from log lines.
+func redactLogLine(line string) string {
+	lower := strings.ToLower(line)
+	for _, marker := range []string{"bearer ", "password=", "passwd=", "secret=", "token=", "psk=", "private_key="} {
+		if idx := strings.Index(lower, marker); idx >= 0 {
+			start := idx + len(marker)
+			end := start
+			for end < len(line) && line[end] != ' ' && line[end] != '\t' && line[end] != ',' && line[end] != ';' && line[end] != '"' && line[end] != '\'' {
+				end++
+			}
+			if end > start {
+				line = line[:start] + redacted + line[end:]
+				lower = strings.ToLower(line)
+			}
+		}
+	}
+	return line
+}
+
 type Outcome string
 
 const (
@@ -78,12 +141,25 @@ type AuditEvent struct {
 }
 
 type Auditor struct {
-	mu    sync.Mutex
-	path  string
-	maxMB int
+	mu          sync.Mutex
+	path        string
+	maxMB       int
+	generations int
 }
 
-func NewAuditor(p string, maxMB int) *Auditor { return &Auditor{path: p, maxMB: maxMB} }
+func NewAuditor(p string, maxMB int) *Auditor {
+	return NewAuditorWithGenerations(p, maxMB, defaultAuditGenerations)
+}
+
+func NewAuditorWithGenerations(p string, maxMB, generations int) *Auditor {
+	if maxMB <= 0 {
+		maxMB = defaultAuditMaxMB
+	}
+	if generations <= 0 {
+		generations = defaultAuditGenerations
+	}
+	return &Auditor{path: p, maxMB: maxMB, generations: generations}
+}
 
 // Record never returns an error and never blocks the request path on failure:
 // auditing must not be able to break the thing it is auditing.
@@ -116,7 +192,12 @@ func (a *Auditor) rotateLocked() {
 	if err != nil || st.Size() < int64(a.maxMB)*1024*1024 {
 		return
 	}
-	_ = os.Rename(a.path, a.path+".1") // one generation is enough; eMMC is 64GB but logs are not the point
+	for i := a.generations; i >= 2; i-- {
+		oldPath := fmt.Sprintf("%s.%d", a.path, i-1)
+		newPath := fmt.Sprintf("%s.%d", a.path, i)
+		_ = os.Rename(oldPath, newPath)
+	}
+	_ = os.Rename(a.path, a.path+".1")
 }
 
 func truncate(s string, n int) string {

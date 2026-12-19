@@ -184,6 +184,9 @@ func uciGet(ctx context.Context, in uciGetIn) (string, string, error) {
 		}
 	}
 	out, err := run(ctx, defaultCmdTimeout, "uci", "show", sel)
+	if err == nil {
+		out = redactUCIShow(out)
+	}
 	return out, "read " + sel, err
 }
 
@@ -438,12 +441,13 @@ func (s *Server) newServerForClient(client string) *mcp.Server {
 				n = 2000
 			}
 			out, err := run(ctx, defaultCmdTimeout, "logread", "-l", fmt.Sprint(n))
-			if err == nil && in.Pattern != "" {
+			if err == nil {
 				var keep []string
 				for _, line := range strings.Split(out, "\n") {
-					if strings.Contains(line, in.Pattern) {
-						keep = append(keep, line)
+					if in.Pattern != "" && !strings.Contains(line, in.Pattern) {
+						continue
 					}
+					keep = append(keep, redactLogLine(line))
 				}
 				out = strings.Join(keep, "\n")
 			}
@@ -501,6 +505,10 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 			if name != "ubus_list" && name != "mfa_unlock" {
 				now := time.Now()
 				cfg := s.cfg()
+				if name == "exec" && !cfg.AllowExec {
+					const msg = "denied: exec is disabled by default (set option allow_exec '1' in /etc/config/openwrt-mcp to enable)"
+					return finish(errResult(msg), OutcomeDenied, "", msg)
+				}
 				p, reason := cfg.AuthorisePolicy(client, name, scopes, now)
 				if p == nil {
 					return finish(errResult(reason), OutcomeDenied, "", reason)
@@ -515,9 +523,11 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 						const msg = "inspection profile permits only fixed queries without arguments"
 						return finish(errResult(msg), OutcomeDenied, "", msg)
 					}
+					s.approvals.setTTL(cfg.ApprovalTTL)
 					id, err := s.approvals.check(client, name, in, now)
 					if err != nil {
-						return finish(errResult(err.Error()), OutcomeDenied, id, err.Error())
+						ev.Approval = id
+						return finish(errResult(err.Error()), OutcomeDenied, "approval pending "+id, err.Error())
 					}
 					ev.Approval = id
 				}

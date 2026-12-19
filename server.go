@@ -47,6 +47,7 @@ func (s *Server) cfg() *Config {
 				s.mu.Lock()
 				s.config, s.cfgTime = fresh, st.ModTime()
 				s.mu.Unlock()
+				s.approvals.setTTL(fresh.ApprovalTTL)
 				log.Printf("openwrt-mcp: reloaded config (%d policies)", len(fresh.Policies))
 			} else {
 				s.mu.Lock()
@@ -80,10 +81,11 @@ func NewServer(configPath, statePath string) (*Server, error) {
 		mfa:        mfa,
 		config:     cfg,
 		tokens:     tokens,
-		audit:      NewAuditor(cfg.AuditPath, cfg.AuditMaxMB),
+		audit:      NewAuditorWithGenerations(cfg.AuditPath, cfg.AuditMaxMB, cfg.AuditGenerations),
 		servers:    map[string]*mcp.Server{},
 		pending:    map[string]*pendingApply{},
 	}
+	s.approvals.setTTL(cfg.ApprovalTTL)
 	s.recoverPending()
 	return s, nil
 }

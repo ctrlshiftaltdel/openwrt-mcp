@@ -78,18 +78,29 @@ func main() {
 			fmt.Println(c)
 		}
 
-	case "pending", "approve", "reject":
+	case "pending", "approve", "reject", "revoke":
 		if (args[0] == "pending" && len(args) != 1) || (args[0] != "pending" && len(args) != 2) {
-			die("usage: openwrt-mcp pending | approve <id> | reject <id>")
+			die("usage: openwrt-mcp pending | approve <id> | reject <id> | revoke <id>")
 		}
 		must(adminCommand(*statePath, strings.Join(args, " ")))
 
-	case "readonly":
+	case "readonly", "observer":
 		if len(args) != 3 {
-			die("usage: openwrt-mcp readonly <client> <duration|never>")
+			die("usage: openwrt-mcp observer <client> <duration|never>")
 		}
-		must(appendPolicy(*configPath, args[1], "", "", args[2]))
-		fmt.Println("inspection profile saved; restart the daemon before use")
+		must(appendProfilePolicy(*configPath, args[1], "observer", "", args[2]))
+		fmt.Println("observer (read-only) profile saved; daemon reloads automatically")
+
+	case "operator":
+		if len(args) < 3 || len(args) > 4 {
+			die("usage: openwrt-mcp operator <client> <duration|never> [scopes]")
+		}
+		scopes := ""
+		if len(args) == 4 {
+			scopes = args[3]
+		}
+		must(appendProfilePolicy(*configPath, args[1], "operator", scopes, args[2]))
+		fmt.Println("operator profile saved; daemon reloads automatically")
 
 	case "allow":
 		if len(args) != 5 {
@@ -97,7 +108,7 @@ func main() {
 				"  e.g. openwrt-mcp allow claude-code ubus_call 'system.info network.interface.wan.status' 30d")
 		}
 		must(appendPolicy(*configPath, args[1], args[2], args[3], args[4]))
-		fmt.Printf("granted %s -> %s on '%s' for %s\nrestart to apply: /etc/init.d/openwrt-mcp restart\n",
+		fmt.Printf("granted %s -> %s on '%s' for %s\n",
 			args[1], args[2], args[3], args[4])
 
 	case "policies":
@@ -202,10 +213,57 @@ func main() {
 // deliberately not exposed as an MCP tool, so there is no tool for a policy to cover and
 // therefore no self-escalation path through the policy system itself.
 func appendPolicy(configPath, client, tools, scopes, duration string) error {
+	if tools == "" {
+		return appendProfilePolicy(configPath, client, "observer", scopes, duration)
+	}
 	if client == "" || strings.ContainsAny(client+tools+scopes, "'\r\n\\") {
 		return fmt.Errorf("invalid client, tools or scopes")
 	}
-	if tools != "" {
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	if cfg.inspectionOnly(client) {
+		return fmt.Errorf("use a separate client for additional grants")
+	}
+	var expires string
+	if duration != "never" {
+		d, err := parseDuration(duration)
+		if err != nil {
+			return err
+		}
+		expires = time.Now().Add(d).Format(time.RFC3339)
+	}
+	var b strings.Builder
+	b.WriteString("\nconfig policy\n")
+	fmt.Fprintf(&b, "\toption client\t'%s'\n", client)
+	for _, t := range strings.Split(tools, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			fmt.Fprintf(&b, "\tlist tools\t'%s'\n", t)
+		}
+	}
+	for _, sc := range strings.Fields(scopes) {
+		fmt.Fprintf(&b, "\tlist scopes\t'%s'\n", sc)
+	}
+	if expires != "" {
+		fmt.Fprintf(&b, "\toption expires\t'%s'\n", expires)
+	}
+	b.WriteString("\toption enabled\t'1'\n")
+
+	f, err := os.OpenFile(configPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(b.String())
+	return err
+}
+
+func appendProfilePolicy(configPath, client, profile, scopes, duration string) error {
+	if client == "" || strings.ContainsAny(client+profile+scopes, "'\r\n\\") {
+		return fmt.Errorf("invalid client, profile or scopes")
+	}
+	if profile != "observer" && profile != "readonly" {
 		cfg, err := LoadConfig(configPath)
 		if err != nil {
 			return err
@@ -225,14 +283,7 @@ func appendPolicy(configPath, client, tools, scopes, duration string) error {
 	var b strings.Builder
 	b.WriteString("\nconfig policy\n")
 	fmt.Fprintf(&b, "\toption client\t'%s'\n", client)
-	if tools == "" {
-		b.WriteString("\toption profile\t'readonly'\n")
-	}
-	for _, t := range strings.Split(tools, ",") {
-		if t = strings.TrimSpace(t); t != "" {
-			fmt.Fprintf(&b, "\tlist tools\t'%s'\n", t)
-		}
-	}
+	fmt.Fprintf(&b, "\toption profile\t'%s'\n", profile)
 	for _, sc := range strings.Fields(scopes) {
 		fmt.Fprintf(&b, "\tlist scopes\t'%s'\n", sc)
 	}
@@ -270,11 +321,12 @@ func usage() {
   pair     <client>                           mint a bearer token, printed once
   unpair   <client>                           revoke every token for a client
   clients                                     list paired clients
-  readonly <client> <dur>                     restrict client to fixed status calls and logs
+  observer <client> <dur>                     Level 1: read-only inspection profile (alias: readonly)
+  operator <client> <dur> [scopes]            Level 2: scoped config management with approval & rollback
   pending                                     inspect proposed high-risk actions locally
-  approve  <id> | reject <id>                 decide one request before its deadline
-  allow    <client> <tools> <scopes> <dur>    grant a standing policy
-  revoke                                      (edit %s and restart)
+  approve  <id> | reject <id> | revoke <id>   decide or revoke one request before its deadline
+  allow    <client> <tools> <scopes> <dur>    grant a custom standing policy
+  (revoke standing policy: edit %s)
   policies                                    show current grants
   status   [--json] [--audit N]                daemon state, pairings, grants, recent audit
   mfa      enrol <client> [device] | status   optional TOTP second factor for gated tools
