@@ -1,0 +1,71 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.6.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run quality checks
+        run: make test
+
+      - name: Fetch official OpenWrt 25.12 SDK host apk tool
+        run: |
+          set -eu
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          mkdir -p .temp/sdk
+          SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fsSL "$SDK_URL" | tar --zstd -xf - -C .temp/sdk --wildcards '*/staging_dir/host/bin/apk' '*/staging_dir/host/lib/*'
+          APK_PATH=$(find .temp/sdk -name apk -type f | head -n 1)
+          LIB_DIR=$(dirname "$APK_PATH")/../lib
+          chmod +x "$APK_PATH"
+          echo "APK_BIN=$PWD/$APK_PATH" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/$LIB_DIR" >> "$GITHUB_ENV"
+
+      - name: Build & verify all release artifacts
+        run: |
+          set -eu
+          make ipk ARCH=amd64 DIST=dist
+          make ipk ARCH=arm64 DIST=dist
+          make apk ARCH=amd64 DIST=dist APK_BIN="$APK_BIN"
+          make apk ARCH=arm64 DIST=dist APK_BIN="$APK_BIN"
+          make checksums DIST=dist
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "OpenWrt MCP Server $TAG" \
+              --generate-notes
+          fi

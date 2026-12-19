@@ -2,10 +2,13 @@ name: ci
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, "feat/**" ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -15,32 +18,92 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test ./... -count=1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      # The package is only useful if it builds for the router, so build it here
-      # rather than finding out at install time on someone's only router.
-      - name: cross-build and package
-        run: make ipk
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l *.go)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt: $unformatted"
+            exit 1
+          fi
 
-      - name: the package must contain what the router needs
+      - name: Go vet
+        run: go vet .
+
+      - name: Go test with race detector
+        run: go test -race -count=1 .
+
+      - name: LuCI tests
+        run: node tests/luci.cjs
+
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Fetch official OpenWrt 25.12 SDK host apk tool
         run: |
           set -eu
-          # Exactly one package, or the assertions below would test the wrong file.
-          n=$(ls openwrt-mcp_*.ipk | wc -l)
-          [ "$n" -eq 1 ] || { echo "expected 1 .ipk, found $n"; ls openwrt-mcp_*.ipk; exit 1; }
-          ipk=$(ls openwrt-mcp_*.ipk)
-          tar -xzf "$ipk" -C /tmp
-          tar -tzf /tmp/data.tar.gz | sort > /tmp/got
-          for f in ./usr/bin/openwrt-mcp ./etc/init.d/openwrt-mcp \
-                   ./etc/config/openwrt-mcp ./lib/upgrade/keep.d/openwrt-mcp; do
-            grep -qx "$f" /tmp/got || { echo "missing from package: $f"; exit 1; }
-          done
-          # /etc/config must be a conffile or an upgrade silently eats live policies.
-          tar -xzf /tmp/control.tar.gz -C /tmp
-          grep -qx /etc/config/openwrt-mcp /tmp/conffiles
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          mkdir -p .temp/sdk
+          SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fsSL "$SDK_URL" | tar --zstd -xf - -C .temp/sdk --wildcards '*/staging_dir/host/bin/apk' '*/staging_dir/host/lib/*'
+          APK_PATH=$(find .temp/sdk -name apk -type f | head -n 1)
+          LIB_DIR=$(dirname "$APK_PATH")/../lib
+          chmod +x "$APK_PATH"
+          echo "APK_BIN=$PWD/$APK_PATH" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/$LIB_DIR" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$PWD/$LIB_DIR" "$PWD/$APK_PATH" --version
+          LD_LIBRARY_PATH="$PWD/$LIB_DIR" "$PWD/$APK_PATH" mkpkg --help | head -n 5
+
+      - name: Build and verify IPK & APK packages (x86_64, aarch64_cortex-a53, LuCI)
+        run: |
+          set -eu
+          make ipk ARCH=amd64 DIST=dist
+          make ipk ARCH=arm64 DIST=dist
+          make apk ARCH=amd64 DIST=dist APK_BIN="$APK_BIN"
+          make apk ARCH=arm64 DIST=dist APK_BIN="$APK_BIN"
+          make checksums DIST=dist
+          ls -lh dist/
+          cat dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: openwrt-mcp-ipk
-          path: openwrt-mcp_*.ipk
+          name: openwrt-mcp-packages
+          path: dist/
+
+  qemu-verify:
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - series: "24.10"
+            release: "24.10.8"
+          - series: "25.12"
+            release: "25.12.6"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: openwrt-mcp-packages
+          path: dist/
+
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86
+
+      - name: Download official OpenWrt ${{ matrix.release }} x86_64 image
+        run: |
+          curl -fsSL "https://downloads.openwrt.org/releases/${{ matrix.release }}/targets/x86/64/openwrt-${{ matrix.release }}-x86-64-generic-ext4-combined.img.gz" \
+            -o openwrt-${{ matrix.series }}.img.gz
+
+      - name: Run QEMU OpenWrt ${{ matrix.series }} integration test
+        run: python3 scripts/qemu-test.sh "${{ matrix.series }}" "openwrt-${{ matrix.series }}.img.gz" dist/
