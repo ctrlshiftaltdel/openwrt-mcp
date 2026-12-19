@@ -105,8 +105,8 @@ case "$MODE" in
 import sys
 with open(sys.argv[1], "rb") as f:
     head = f.read(16)
-# apk-tools v3 ADB packages start with "ADB." (uncompressed) or gzip/zstd wrapping ADB.
-if not (head[:4] == b"ADB." or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"):
+# apk-tools v3 ADB packages start with "ADB" (e.g. "ADBd", "ADBc", "ADB.") or gzip/zstd wrapping ADB.
+if not (head[:3] == b"ADB" or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"):
     sys.exit(f"{sys.argv[1]}: unexpected APK magic {head[:4]!r}")
 PY
 		if ! command -v "$APK_BIN" >/dev/null 2>&1; then
