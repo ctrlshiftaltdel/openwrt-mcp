@@ -43,6 +43,7 @@ type clientReport struct {
 }
 
 type policyReport struct {
+	Shadowed  bool     `json:"shadowed,omitempty"`
 	ReadOnly  bool     `json:"readonly"`
 	Client    string   `json:"client"`
 	Tools     []string `json:"tools"`
@@ -64,6 +65,10 @@ type auditRow struct {
 }
 
 func runStatus(configPath, statePath string, auditLines int, asJSON bool) error {
+	return reportStatus(configPath, statePath, auditLines, asJSON, false)
+}
+
+func reportStatus(configPath, statePath string, auditLines int, asJSON, compact bool) error {
 	cfg, err := LoadConfig(configPath)
 	if err != nil {
 		return err
@@ -81,6 +86,7 @@ func runStatus(configPath, statePath string, auditLines int, asJSON bool) error 
 	now := time.Now()
 	for _, p := range cfg.Policies {
 		pr := policyReport{
+			Shadowed: !p.ReadOnly && cfg.inspectionOnly(p.Client),
 			ReadOnly: p.ReadOnly, Client: p.Client, Tools: p.Tools, Scopes: p.Scopes,
 			MaxPerMin: p.MaxPerMin, Enabled: p.Enabled,
 		}
@@ -111,7 +117,14 @@ func runStatus(configPath, statePath string, auditLines int, asJSON bool) error 
 		return writeStatusText(os.Stdout, rep)
 	}
 	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
+	if compact {
+		for i := range rep.Audit {
+			row := &rep.Audit[i]
+			row.Summary, row.Error, row.Scope = "", "", ""
+		}
+	} else {
+		enc.SetIndent("", "  ")
+	}
 	return enc.Encode(rep)
 }
 

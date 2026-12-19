@@ -1,0 +1,7 @@
+{
+  "luci-app-openwrt-mcp": {
+    "description": "Inspect MCP status and control the daemon",
+    "read": { "ubus": { "openwrt-mcp": ["status"] } },
+    "write": { "ubus": { "openwrt-mcp": ["start", "stop", "restart"] } }
+  }
+}

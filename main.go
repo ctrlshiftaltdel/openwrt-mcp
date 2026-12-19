@@ -184,10 +184,11 @@ func main() {
 		// Backs the router's own web UI via the oui-httpd RPC module; --json is the
 		// machine-readable form of exactly what the text output shows.
 		fs := flag.NewFlagSet("status", flag.ExitOnError)
+		luci := fs.Bool("luci", false, "compact status without audit details")
 		asJSON := fs.Bool("json", false, "emit JSON")
 		lines := fs.Int("audit", 20, "how many recent audit entries to include (0 for none)")
 		must(fs.Parse(args[1:]))
-		must(runStatus(*configPath, *statePath, *lines, *asJSON))
+		must(reportStatus(*configPath, *statePath, *lines, *asJSON || *luci, *luci))
 
 	case "version":
 		fmt.Printf("openwrt-mcp %s\n", version)

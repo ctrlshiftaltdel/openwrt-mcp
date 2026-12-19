@@ -1,0 +1,8 @@
+{
+  "admin/services/openwrt-mcp": {
+    "title": "OpenWrt MCP",
+    "order": 95,
+    "action": { "type": "view", "path": "services/openwrt-mcp" },
+    "depends": { "acl": ["luci-app-openwrt-mcp"] }
+  }
+}

@@ -1,0 +1,22 @@
+#!/bin/sh
+# rpcd exec plugin. Never pass request data to a shell or the CLI.
+case "$1" in
+	list)
+		echo '{"status":{},"start":{},"stop":{},"restart":{}}'
+		;;
+	call)
+		read -r payload || :
+		case "$2" in
+			status) exec /usr/bin/openwrt-mcp status --luci --audit 12 ;;
+			start|stop|restart)
+				if /etc/init.d/openwrt-mcp "$2" >/dev/null 2>&1; then
+					echo '{"ok":true}'
+				else
+					echo '{"ok":false}'
+				fi
+				;;
+			*) exit 1 ;;
+		esac
+		;;
+	*) exit 1 ;;
+esac

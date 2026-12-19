@@ -198,3 +198,17 @@ func captureStdout(t *testing.T, fn func()) string {
 	os.Stdout = orig
 	return <-done
 }
+
+func TestLuCIStatusOmitsAuditDetails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := statusFile(t, dir, "config", "config server\n option listen '127.0.0.1:9'\n option audit '"+dir+"/log'\n")
+	statusFile(t, dir, "log", `{"client":"inspector","tool":"exec","scope":"sensitive","summary":"sensitive","error":"sensitive","args":["sensitive"],"outcome":"DENIED"}`)
+	out := captureStdout(t, func() {
+		if err := reportStatus(cfg, dir, 12, true, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if strings.Contains(out, "sensitive") || !strings.Contains(out, "DENIED") || !json.Valid([]byte(out)) {
+		t.Fatal(out)
+	}
+}
