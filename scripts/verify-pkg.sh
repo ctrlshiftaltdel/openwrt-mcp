@@ -118,13 +118,16 @@ PY
 			echo "error: '$APK_BIN adbdump $APK' produced empty output" >&2
 			exit 1
 		fi
-		echo "$DUMP" | grep -q "arch: $ARCH" || { echo "APK arch mismatch (want $ARCH)"; exit 1; }
+		echo "$DUMP" | grep -q "arch: $ARCH" || { echo "APK arch mismatch (want $ARCH)" >&2; exit 1; }
 		if [ "$MODE" = "apk-core" ]; then
-			echo "$DUMP" | grep -q "name: openwrt-mcp"
-			echo "$DUMP" | grep -q "usr/bin/openwrt-mcp"
+			echo "$DUMP" | grep -q "name: openwrt-mcp" || { echo "APK missing package/binary name: openwrt-mcp" >&2; exit 1; }
+			echo "$DUMP" | grep -q "name: usr/bin" || { echo "APK missing dir usr/bin" >&2; exit 1; }
+			echo "$DUMP" | grep -q "name: etc/init.d" || { echo "APK missing dir etc/init.d" >&2; exit 1; }
+			echo "$DUMP" | grep -q "name: etc/config" || { echo "APK missing dir etc/config" >&2; exit 1; }
 		else
-			echo "$DUMP" | grep -q "name: luci-app-openwrt-mcp"
-			echo "$DUMP" | grep -q "openwrt-mcp.zh-cn.lmo"
+			echo "$DUMP" | grep -q "name: luci-app-openwrt-mcp" || { echo "APK missing package name: luci-app-openwrt-mcp" >&2; exit 1; }
+			echo "$DUMP" | grep -q "openwrt-mcp.zh-cn.lmo" || { echo "APK missing zh-cn.lmo translation" >&2; exit 1; }
+			echo "$DUMP" | grep -q "openwrt-mcp.js" || { echo "APK missing LuCI view JS" >&2; exit 1; }
 		fi
 		echo "OK $MODE: $APK ($ARCH)"
 		;;
