@@ -62,18 +62,20 @@ case "$MODE" in
 
 		cat > "$SCRIPTS/post-install" <<EOF
 #!/bin/sh
+[ -z "\${IPKG_INSTROOT:-}" ] || exit 0
 /etc/init.d/$PKG enable
 /etc/init.d/$PKG restart
 exit 0
 EOF
 		cat > "$SCRIPTS/post-upgrade" <<EOF
 #!/bin/sh
-/etc/init.d/$PKG enable
-/etc/init.d/$PKG restart
+[ -z "\${IPKG_INSTROOT:-}" ] || exit 0
+/etc/init.d/$PKG restart >/dev/null 2>&1 || true
 exit 0
 EOF
 		cat > "$SCRIPTS/pre-deinstall" <<EOF
 #!/bin/sh
+[ -z "\${IPKG_INSTROOT:-}" ] || exit 0
 /etc/init.d/$PKG stop >/dev/null 2>&1 || true
 /etc/init.d/$PKG disable >/dev/null 2>&1 || true
 exit 0

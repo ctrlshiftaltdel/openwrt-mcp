@@ -245,16 +245,47 @@ func (s *Server) Serve() error {
 // All apply, confirm, and rollback operations are serialised under uciMu.
 
 type pendingApply struct {
-	Token      string    `json:"token"`
-	Client     string    `json:"client,omitempty"`
-	ApprovalID string    `json:"approval_id,omitempty"`
-	Snapshot   string    `json:"snapshot"`
-	CreatedAt  time.Time `json:"created_at,omitempty"`
-	Deadline   time.Time `json:"deadline"`
-	Configs    []string  `json:"configs"`
-	LastError  string    `json:"last_error,omitempty"`
+	Token          string    `json:"token"`
+	Client         string    `json:"client,omitempty"`
+	ApprovalID     string    `json:"approval_id,omitempty"`
+	Snapshot       string    `json:"snapshot"`
+	CreatedAt      time.Time `json:"created_at,omitempty"`
+	Deadline       time.Time `json:"deadline"`
+	Configs        []string  `json:"configs"`
+	LastError      string    `json:"last_error,omitempty"`
+	RollbackFailed bool      `json:"rollback_failed,omitempty"`
 
 	timer *time.Timer
+}
+
+func shortToken(tok string) string {
+	if len(tok) <= 8 {
+		return "<redacted>"
+	}
+	return tok[:8] + "..."
+}
+
+// uciChangeConfigs extracts only the unique config names from `uci changes` output
+// so secret option values (e.g. wireless PSKs) are never echoed in error messages or audit logs.
+func uciChangeConfigs(out string) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, "-+ ")
+		if dot := strings.IndexByte(line, '.'); dot > 0 {
+			cfg := line[:dot]
+			if !seen[cfg] {
+				seen[cfg] = true
+				names = append(names, cfg)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (s *Server) pendingPath() string { return filepath.Join(s.statePath, "pending.json") }
@@ -338,9 +369,14 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	}
 
 	// Refuse to start on top of somebody else's uncommitted edits -- committing those
-	// as a side effect would apply changes nobody asked us for.
+	// as a side effect would apply changes nobody asked us for. Never echo raw values
+	// (which may contain wireless PSKs or passwords); report only affected config names.
 	if out, err := run(ctx, defaultCmdTimeout, "uci", "changes"); err == nil && strings.TrimSpace(out) != "" {
-		return "", "", fmt.Errorf("refusing to apply: uncommitted UCI changes already exist:\n%s", out)
+		cfgs := uciChangeConfigs(out)
+		if len(cfgs) > 0 {
+			return "", "", fmt.Errorf("refusing to apply: uncommitted UCI changes already exist in: %s", strings.Join(cfgs, ", "))
+		}
+		return "", "", fmt.Errorf("refusing to apply: uncommitted UCI changes already exist")
 	}
 
 	// Work out which configs are affected before snapshotting: the snapshot covers only
@@ -378,12 +414,12 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	for _, c := range in.Changes {
 		key := uciKey(c)
 		argv := uciArgv(c)
-		if out, err := run(ctx, defaultCmdTimeout, argv...); err != nil {
+		if _, err := run(ctx, defaultCmdTimeout, argv...); err != nil {
 			for _, name := range names {
 				_, _ = run(ctx, defaultCmdTimeout, "uci", "revert", name)
 			}
 			_ = os.Remove(snapshot)
-			return "", "", fmt.Errorf("staging %s failed: %w\n%s", key, err, out)
+			return "", "", fmt.Errorf("staging %s failed: %w", key, err)
 		}
 	}
 
@@ -462,6 +498,10 @@ func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, 
 		s.mu.Unlock()
 		return "", "", fmt.Errorf("no pending apply with token %q (it may have already rolled back)", token)
 	}
+	if p.RollbackFailed {
+		s.mu.Unlock()
+		return "", "", fmt.Errorf("cannot confirm: automatic rollback failed for %s; manual recovery required from %s", strings.Join(p.Configs, ", "), p.Snapshot)
+	}
 	if p.Client != "" && client != "" && p.Client != client {
 		s.mu.Unlock()
 		return "", "", fmt.Errorf("denied: token %q belongs to client %q, not %q", token, p.Client, client)
@@ -497,8 +537,11 @@ func (s *Server) rollback(token, reason string) {
 	defer cancel()
 	err := s.restoreSnapshot(ctx, p.Snapshot, p.Configs)
 	if err != nil {
-		// Preserve pending record and snapshot for manual recovery!
+		// Preserve pending record and snapshot for manual recovery and block uci_confirm.
+		s.mu.Lock()
+		p.RollbackFailed = true
 		p.LastError = err.Error()
+		s.mu.Unlock()
 		_ = s.savePending()
 		msg := fmt.Sprintf("ROLLBACK FAILED (%s): %v (snapshot preserved at %s)", reason, err, p.Snapshot)
 		log.Printf("openwrt-mcp: %s", msg)
@@ -543,8 +586,10 @@ func (s *Server) restoreSnapshot(ctx context.Context, snapshot string, configs [
 	for _, c := range configs {
 		_, _ = run(ctx, defaultCmdTimeout, "uci", "revert", c)
 	}
+	// Once files are restored on disk, treat reload_config failure as a non-fatal warning
+	// so subsequent restarts do not re-extract an old snapshot over newer operator edits.
 	if out, err := run(ctx, defaultCmdTimeout, "ubus", "call", "uci", "reload_config", "{}"); err != nil {
-		return fmt.Errorf("reload after restore failed: %w\n%s", err, out)
+		log.Printf("openwrt-mcp: warning: uci reload_config after restore failed: %v (%s)", err, strings.TrimSpace(out))
 	}
 	_ = os.Remove(snapshot)
 	return nil
@@ -614,11 +659,18 @@ func (s *Server) recoverPending() {
 	defer cancel()
 	var failed []*pendingApply
 	for _, p := range list {
-		log.Printf("openwrt-mcp: unconfirmed apply %s found at startup, rolling back %s", p.Token, strings.Join(p.Configs, ", "))
+		// If the snapshot was already removed (e.g. crash between remove and savePending),
+		// treat it as already restored rather than failing forever on every boot.
+		if _, statErr := os.Stat(p.Snapshot); os.IsNotExist(statErr) && !p.RollbackFailed {
+			log.Printf("openwrt-mcp: pending apply %s snapshot already absent; clearing stale record", shortToken(p.Token))
+			continue
+		}
+		log.Printf("openwrt-mcp: unconfirmed apply %s found at startup, rolling back %s", shortToken(p.Token), strings.Join(p.Configs, ", "))
 		if err := s.restoreSnapshot(ctx, p.Snapshot, p.Configs); err != nil {
+			p.RollbackFailed = true
 			p.LastError = err.Error()
 			failed = append(failed, p)
-			log.Printf("openwrt-mcp: recovery rollback failed for %s (data preserved): %v", p.Token, err)
+			log.Printf("openwrt-mcp: recovery rollback failed for %s (data preserved): %v", shortToken(p.Token), err)
 			s.audit.Record(AuditEvent{
 				Approval: p.ApprovalID,
 				Time:     nowISO(),
@@ -626,7 +678,7 @@ func (s *Server) recoverPending() {
 				Tool:     "uci_rollback",
 				Scope:    strings.Join(p.Configs, " "),
 				Outcome:  OutcomeError,
-				Summary:  fmt.Sprintf("startup recovery failed for %s (snapshot preserved at %s)", p.Token, p.Snapshot),
+				Summary:  fmt.Sprintf("startup recovery failed for %s (snapshot preserved at %s)", shortToken(p.Token), p.Snapshot),
 				Error:    err.Error(),
 			})
 			continue
@@ -645,8 +697,11 @@ func (s *Server) recoverPending() {
 		_ = os.Remove(s.pendingPath())
 		return
 	}
-	// Preserve failed entries in pending.json so the operator can inspect and recover manually.
-	if out, err := json.MarshalIndent(failed, "", "  "); err == nil {
-		_ = os.WriteFile(s.pendingPath(), out, 0o600)
+	// Carry failed entries into s.pending so subsequent savePending() calls never wipe them.
+	s.mu.Lock()
+	for _, p := range failed {
+		s.pending[p.Token] = p
 	}
+	s.mu.Unlock()
+	_ = s.savePending()
 }

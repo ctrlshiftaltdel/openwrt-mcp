@@ -100,19 +100,49 @@ func redactUCIShow(out string) string {
 	return strings.Join(lines, "\n")
 }
 
-// redactLogLine scrubs bearer tokens and inline password/secret assignments from log lines.
+// redactLogLine scrubs all occurrences of bearer tokens and inline password/secret
+// assignments (including quoted values) from log lines.
 func redactLogLine(line string) string {
 	lower := strings.ToLower(line)
 	for _, marker := range []string{"bearer ", "password=", "passwd=", "secret=", "token=", "psk=", "private_key="} {
-		if idx := strings.Index(lower, marker); idx >= 0 {
+		searchFrom := 0
+		for searchFrom < len(lower) {
+			rel := strings.Index(lower[searchFrom:], marker)
+			if rel < 0 {
+				break
+			}
+			idx := searchFrom + rel
 			start := idx + len(marker)
-			end := start
+			if start >= len(line) {
+				break
+			}
+			var end int
+			if line[start] == '"' || line[start] == '\'' {
+				quote := line[start]
+				valStart := start + 1
+				end = valStart
+				for end < len(line) && line[end] != quote {
+					end++
+				}
+				if end > valStart {
+					line = line[:valStart] + redacted + line[end:]
+					lower = strings.ToLower(line)
+					searchFrom = valStart + len(redacted)
+					continue
+				}
+				searchFrom = start + 1
+				continue
+			}
+			end = start
 			for end < len(line) && line[end] != ' ' && line[end] != '\t' && line[end] != ',' && line[end] != ';' && line[end] != '"' && line[end] != '\'' {
 				end++
 			}
 			if end > start {
 				line = line[:start] + redacted + line[end:]
 				lower = strings.ToLower(line)
+				searchFrom = start + len(redacted)
+			} else {
+				searchFrom = start + 1
 			}
 		}
 	}

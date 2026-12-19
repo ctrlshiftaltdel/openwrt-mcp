@@ -109,18 +109,22 @@ with open(sys.argv[1], "rb") as f:
 if not (head[:4] == b"ADB." or head[:2] == b"\x1f\x8b" or head[:4] == b"\x28\xb5\x2f\xfd"):
     sys.exit(f"{sys.argv[1]}: unexpected APK magic {head[:4]!r}")
 PY
-		if command -v "$APK_BIN" >/dev/null 2>&1; then
-			DUMP=$("$APK_BIN" adbdump "$APK" 2>/dev/null || true)
-			if [ -n "$DUMP" ]; then
-				echo "$DUMP" | grep -q "arch: $ARCH" || { echo "APK arch mismatch (want $ARCH)"; exit 1; }
-				if [ "$MODE" = "apk-core" ]; then
-					echo "$DUMP" | grep -q "name: openwrt-mcp"
-					echo "$DUMP" | grep -q "openwrt-mcp"
-				else
-					echo "$DUMP" | grep -q "name: luci-app-openwrt-mcp"
-					echo "$DUMP" | grep -q "openwrt-mcp.zh-cn.lmo"
-				fi
-			fi
+		if ! command -v "$APK_BIN" >/dev/null 2>&1; then
+			echo "error: '$APK_BIN' not found for APK content verification" >&2
+			exit 1
+		fi
+		DUMP=$("$APK_BIN" adbdump "$APK")
+		if [ -z "$DUMP" ]; then
+			echo "error: '$APK_BIN adbdump $APK' produced empty output" >&2
+			exit 1
+		fi
+		echo "$DUMP" | grep -q "arch: $ARCH" || { echo "APK arch mismatch (want $ARCH)"; exit 1; }
+		if [ "$MODE" = "apk-core" ]; then
+			echo "$DUMP" | grep -q "name: openwrt-mcp"
+			echo "$DUMP" | grep -q "usr/bin/openwrt-mcp"
+		else
+			echo "$DUMP" | grep -q "name: luci-app-openwrt-mcp"
+			echo "$DUMP" | grep -q "openwrt-mcp.zh-cn.lmo"
 		fi
 		echo "OK $MODE: $APK ($ARCH)"
 		;;

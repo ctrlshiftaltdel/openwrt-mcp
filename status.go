@@ -368,6 +368,9 @@ func tailAudit(path string, n int) []auditRow {
 	if n <= 0 {
 		return nil
 	}
+	if n > 500 {
+		n = 500
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil

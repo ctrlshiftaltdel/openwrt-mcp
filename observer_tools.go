@@ -634,14 +634,16 @@ func handleSystemLogs(ctx context.Context, in systemLogsIn) (string, string, err
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		low := strings.ToLower(line)
+		// Redact BEFORE applying pattern/level filters so callers cannot probe secrets.
+		clean := redactLogLine(line)
+		low := strings.ToLower(clean)
 		if pat != "" && !strings.Contains(low, pat) {
 			continue
 		}
 		if lvl != "" && !strings.Contains(low, "."+lvl+" ") && !strings.Contains(low, " "+lvl+" ") {
 			continue
 		}
-		matched = append(matched, redactLogLine(line))
+		matched = append(matched, clean)
 	}
 	page, truncated := paginateSlice(matched, offset, lines)
 	out, err := jsonText(map[string]any{

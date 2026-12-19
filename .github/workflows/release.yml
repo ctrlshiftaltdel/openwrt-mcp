@@ -36,22 +36,12 @@ jobs:
           mkdir -p .temp/sdk
           SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
           curl -fsSL "$SDK_URL" | tar --zstd -xf - -C .temp/sdk --wildcards \
-            '*/staging_dir/host/bin/apk' \
+            '*/staging_dir/host/bin/*' \
             '*/staging_dir/host/lib/*'
           APK_PATH=$(find .temp/sdk -path '*/staging_dir/host/bin/apk' -type f | head -n 1)
           chmod +x "$APK_PATH"
-          if "$PWD/$APK_PATH" --version >/dev/null 2>&1; then
-            echo "APK_BIN=$PWD/$APK_PATH" >> "$GITHUB_ENV"
-          else
-            LIB_DIR=$(dirname "$APK_PATH")/../lib
-            LD_SO=$(find "$LIB_DIR" -maxdepth 1 -name 'ld-linux-*.so.*' | head -n 1)
-            cat > "$PWD/.temp/apk-wrapper.sh" <<WRAP
-          #!/bin/sh
-          exec "$PWD/$LD_SO" --library-path "$PWD/$LIB_DIR" "$PWD/$APK_PATH" "\$@"
-          WRAP
-            chmod +x "$PWD/.temp/apk-wrapper.sh"
-            echo "APK_BIN=$PWD/.temp/apk-wrapper.sh" >> "$GITHUB_ENV"
-          fi
+          echo "APK_BIN=$PWD/$APK_PATH" >> "$GITHUB_ENV"
+          "$PWD/$APK_PATH" --version
 
       - name: Build & verify all release artifacts
         run: |
@@ -67,16 +57,18 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           set -eu
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+            TAG="${INPUT_TAG}"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
+              --target "${GITHUB_SHA}" \
               --title "OpenWrt MCP Server $TAG" \
               --generate-notes
           fi
