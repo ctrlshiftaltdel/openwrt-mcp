@@ -504,6 +504,8 @@ func (s *Server) newServerForClient(client string) *mcp.Server {
 			return out, fmt.Sprintf("%d lines", n), err
 		})
 
+	s.registerObserverTools(srv, client)
+
 	return srv
 }
 
