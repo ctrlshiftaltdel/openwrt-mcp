@@ -52,7 +52,7 @@ checksums:
 release: test
 	$(MAKE) ipk ARCH=amd64 GO=$(GO) DIST=$(DIST)
 	$(MAKE) ipk ARCH=arm64 GO=$(GO) DIST=$(DIST)
-	@if command -v $(APK_BIN) >/dev/null 2>&1 && $(APK_BIN) mkpkg --help >/dev/null 2>&1; then \
+	@if command -v $(APK_BIN) >/dev/null 2>&1 && ( $(APK_BIN) mkpkg --help 2>&1 || true ) | grep -q 'mkpkg'; then \
 		$(MAKE) apk ARCH=amd64 GO=$(GO) DIST=$(DIST) APK_BIN=$(APK_BIN); \
 		$(MAKE) apk ARCH=arm64 GO=$(GO) DIST=$(DIST) APK_BIN=$(APK_BIN); \
 	else \

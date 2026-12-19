@@ -16,7 +16,7 @@ if ! command -v "$APK_BIN" >/dev/null 2>&1; then
 	echo "hint: set APK_BIN=/path/to/openwrt-sdk/staging_dir/host/bin/apk or run in GitHub Actions." >&2
 	exit 1
 fi
-if ! "$APK_BIN" mkpkg --help >/dev/null 2>&1; then
+if ! ("$APK_BIN" mkpkg --help 2>&1 || true) | grep -q 'mkpkg'; then
 	echo "error: '$APK_BIN' does not support 'mkpkg' (apk-tools v3 required)." >&2
 	exit 1
 fi
