@@ -108,6 +108,7 @@ func splitUCI(line string) ([]string, bool) {
 // ---------------------------------------------------------------- policies
 
 type Policy struct {
+	ReadOnly  bool
 	Client    string
 	Tools     []string
 	Scopes    []string // globs matched against a per-tool scope string
@@ -189,6 +190,15 @@ func policyFromSection(s uciSection) (*Policy, error) {
 	if v := s.Options["scopes"]; v != "" {
 		p.Scopes = append(p.Scopes, strings.Fields(v)...)
 	}
+	switch s.Options["profile"] {
+	case "readonly":
+		p.ReadOnly = true
+		p.Tools = []string{"ubus_call", "logread"}
+		p.Scopes = append([]string(nil), readMethods...)
+	case "":
+	default:
+		return nil, fmt.Errorf("unknown profile")
+	}
 	if len(p.Tools) == 0 {
 		return nil, fmt.Errorf("grants no tools")
 	}
@@ -235,6 +245,15 @@ func (p *Policy) NeedsMFA(tool string) bool {
 	return false
 }
 
+func (c *Config) inspectionOnly(client string) bool {
+	for _, p := range c.Policies {
+		if p.Client == client && p.Enabled && p.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
 // Authorise reports whether any single policy permits client/tool and covers *every*
 // scope in scopes. Denial is the default: a miss on any dimension falls through to the
 // next policy and, if none match, to a refusal. A policy can only ever *add* permission,
@@ -251,10 +270,13 @@ func (c *Config) Authorise(client, tool string, scopes []string, now time.Time) 
 // to know whether that grant additionally demands a second factor. Authorise remains as the
 // boolean form because most callers only ask "may I".
 func (c *Config) AuthorisePolicy(client, tool string, scopes []string, now time.Time) (*Policy, string) {
+	// A dedicated inspection identity must not inherit earlier write grants.
+	// Even after expiry it stays restricted until its profile is removed.
+	restricted := c.inspectionOnly(client)
 	var sawClientTool bool
 	var uncovered string
 	for _, p := range c.Policies {
-		if !p.Enabled || p.Client != client || !contains(p.Tools, tool) {
+		if (restricted && !p.ReadOnly) || !p.Enabled || p.Client != client || !contains(p.Tools, tool) {
 			continue
 		}
 		if !p.Expires.IsZero() && now.After(p.Expires) {

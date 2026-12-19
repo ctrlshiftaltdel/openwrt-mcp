@@ -43,6 +43,7 @@ type clientReport struct {
 }
 
 type policyReport struct {
+	ReadOnly  bool     `json:"readonly"`
 	Client    string   `json:"client"`
 	Tools     []string `json:"tools"`
 	Scopes    []string `json:"scopes"`
@@ -80,7 +81,7 @@ func runStatus(configPath, statePath string, auditLines int, asJSON bool) error 
 	now := time.Now()
 	for _, p := range cfg.Policies {
 		pr := policyReport{
-			Client: p.Client, Tools: p.Tools, Scopes: p.Scopes,
+			ReadOnly: p.ReadOnly, Client: p.Client, Tools: p.Tools, Scopes: p.Scopes,
 			MaxPerMin: p.MaxPerMin, Enabled: p.Enabled,
 		}
 		if !p.Expires.IsZero() {

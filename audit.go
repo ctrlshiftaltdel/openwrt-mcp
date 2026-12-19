@@ -65,6 +65,7 @@ const (
 )
 
 type AuditEvent struct {
+	Approval string  `json:"approval,omitempty"`
 	Time     string  `json:"time"`
 	Client   string  `json:"client"`
 	Tool     string  `json:"tool,omitempty"`

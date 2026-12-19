@@ -16,9 +16,9 @@ import (
 //
 // Released under the MIT Licence. See the LICENSE file.
 
-var version = "0.5.0"
+var version = "0.6.0"
 
-const sourceURL = "https://github.com/GlassOnTin/openwrt-mcp"
+const sourceURL = "https://github.com/ctrlshiftaltdel/openwrt-mcp"
 
 const (
 	defaultConfigPath = "/etc/config/openwrt-mcp"
@@ -78,10 +78,23 @@ func main() {
 			fmt.Println(c)
 		}
 
+	case "pending", "approve", "reject":
+		if (args[0] == "pending" && len(args) != 1) || (args[0] != "pending" && len(args) != 2) {
+			die("usage: openwrt-mcp pending | approve <id> | reject <id>")
+		}
+		must(adminCommand(*statePath, strings.Join(args, " ")))
+
+	case "readonly":
+		if len(args) != 3 {
+			die("usage: openwrt-mcp readonly <client> <duration|never>")
+		}
+		must(appendPolicy(*configPath, args[1], "", "", args[2]))
+		fmt.Println("inspection profile saved; restart the daemon before use")
+
 	case "allow":
 		if len(args) != 5 {
 			die("usage: openwrt-mcp allow <client> <tool[,tool...]> <scope-glob[ scope-glob...]> <duration|never>\n" +
-				"  e.g. openwrt-mcp allow claude-code ubus_call 'network.* iwinfo.*' 30d")
+				"  e.g. openwrt-mcp allow claude-code ubus_call 'system.info network.interface.wan.status' 30d")
 		}
 		must(appendPolicy(*configPath, args[1], args[2], args[3], args[4]))
 		fmt.Printf("granted %s -> %s on '%s' for %s\nrestart to apply: /etc/init.d/openwrt-mcp restart\n",
@@ -188,6 +201,18 @@ func main() {
 // deliberately not exposed as an MCP tool, so there is no tool for a policy to cover and
 // therefore no self-escalation path through the policy system itself.
 func appendPolicy(configPath, client, tools, scopes, duration string) error {
+	if client == "" || strings.ContainsAny(client+tools+scopes, "'\r\n\\") {
+		return fmt.Errorf("invalid client, tools or scopes")
+	}
+	if tools != "" {
+		cfg, err := LoadConfig(configPath)
+		if err != nil {
+			return err
+		}
+		if cfg.inspectionOnly(client) {
+			return fmt.Errorf("use a separate client for additional grants")
+		}
+	}
 	var expires string
 	if duration != "never" {
 		d, err := parseDuration(duration)
@@ -199,6 +224,9 @@ func appendPolicy(configPath, client, tools, scopes, duration string) error {
 	var b strings.Builder
 	b.WriteString("\nconfig policy\n")
 	fmt.Fprintf(&b, "\toption client\t'%s'\n", client)
+	if tools == "" {
+		b.WriteString("\toption profile\t'readonly'\n")
+	}
 	for _, t := range strings.Split(tools, ",") {
 		if t = strings.TrimSpace(t); t != "" {
 			fmt.Fprintf(&b, "\tlist tools\t'%s'\n", t)
@@ -241,6 +269,9 @@ func usage() {
   pair     <client>                           mint a bearer token, printed once
   unpair   <client>                           revoke every token for a client
   clients                                     list paired clients
+  readonly <client> <dur>                     restrict client to fixed status calls and logs
+  pending                                     inspect proposed high-risk actions locally
+  approve  <id> | reject <id>                 decide one request before its deadline
   allow    <client> <tools> <scopes> <dur>    grant a standing policy
   revoke                                      (edit %s and restart)
   policies                                    show current grants

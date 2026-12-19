@@ -18,6 +18,7 @@ import (
 )
 
 type Server struct {
+	approvals  approvalQueue
 	configPath string
 	statePath  string
 	audit      *Auditor
@@ -168,6 +169,12 @@ func (s *Server) Serve() error {
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
+	control, err := s.listenControl()
+	if err != nil {
+		return fmt.Errorf("approval socket: %w", err)
+	}
+	defer control.Close()
 	log.Printf("openwrt-mcp %s listening on %s (%d policies, %d paired clients)",
 		version, cfg.Listen, len(cfg.Policies), len(s.tokens.Clients()))
 	srv := &http.Server{
@@ -365,7 +372,7 @@ func (s *Server) uciConfirm(ctx context.Context, token string) (string, string, 
 	_ = os.Remove(p.Snapshot)
 	s.savePending()
 	return fmt.Sprintf("Confirmed. Rollback cancelled; changes to %s are permanent.", strings.Join(p.Configs, ", ")),
-		"confirmed " + token, nil
+		"confirmed", nil
 }
 
 func (s *Server) rollback(token, reason string) {

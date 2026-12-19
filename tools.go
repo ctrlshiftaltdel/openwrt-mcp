@@ -477,7 +477,8 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 			started := time.Now()
 			scopes := scopeOf(in)
 			ev := AuditEvent{Time: nowISO(), Client: client, Tool: name, Scope: strings.Join(scopes, " ")}
-			if b, err := json.Marshal(in); err == nil {
+			// Arbitrary args may include credentials in positionals or "value".
+			if b, err := json.Marshal(in); err == nil && (name == "uci_get" || name == "ubus_list") {
 				var m any
 				if json.Unmarshal(b, &m) == nil {
 					ev.Args = m
@@ -499,7 +500,8 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 			// code it does nothing but record a failed attempt.
 			if name != "ubus_list" && name != "mfa_unlock" {
 				now := time.Now()
-				p, reason := s.cfg().AuthorisePolicy(client, name, scopes, now)
+				cfg := s.cfg()
+				p, reason := cfg.AuthorisePolicy(client, name, scopes, now)
 				if p == nil {
 					return finish(errResult(reason), OutcomeDenied, "", reason)
 				}
@@ -508,9 +510,23 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 				if r := s.mfaGate(p, client, name, now); r != "" {
 					return finish(errResult(r), OutcomeDenied, "", r)
 				}
+				if !safeQuery(name, in) {
+					if p.ReadOnly {
+						const msg = "inspection profile permits only fixed queries without arguments"
+						return finish(errResult(msg), OutcomeDenied, "", msg)
+					}
+					id, err := s.approvals.check(client, name, in, now)
+					if err != nil {
+						return finish(errResult(err.Error()), OutcomeDenied, id, err.Error())
+					}
+					ev.Approval = id
+				}
 			}
 
 			out, summary, err := fn(ctx, in)
+			if ev.Approval != "" {
+				summary = "approved operation " + ev.Approval
+			}
 			if err != nil {
 				msg := err.Error()
 				if out != "" {
