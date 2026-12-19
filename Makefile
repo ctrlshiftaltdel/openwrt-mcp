@@ -46,7 +46,7 @@ checksums:
 	@cd $(DIST) && rm -f SHA256SUMS && \
 	HASH_CMD=$$(command -v sha256sum || echo "shasum -a 256"); \
 	for f in openwrt-mcp.* *.ipk *.apk; do \
-		[ -f "$$f" ] && $$HASH_CMD "$$f" >> SHA256SUMS; \
+		if [ -f "$$f" ]; then $$HASH_CMD "$$f" >> SHA256SUMS; fi; \
 	done
 
 release: test
