@@ -2,13 +2,13 @@
 # rpcd exec plugin. Never pass request data to a shell or the CLI.
 case "$1" in
 	list)
-		echo '{"status":{},"start":{},"stop":{},"restart":{}}'
+		echo '{"status":{},"start":{},"stop":{},"restart":{},"enable":{},"disable":{}}'
 		;;
 	call)
 		read -r payload || :
 		case "$2" in
-			status) exec /usr/bin/openwrt-mcp status --luci --audit 12 ;;
-			start|stop|restart)
+			status) exec /usr/bin/openwrt-mcp status --luci --audit 20 ;;
+			start|stop|restart|enable|disable)
 				if /etc/init.d/openwrt-mcp "$2" >/dev/null 2>&1; then
 					echo '{"ok":true}'
 				else

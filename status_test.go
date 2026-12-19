@@ -212,3 +212,46 @@ func TestLuCIStatusOmitsAuditDetails(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestStatusNeverExposesRollbackTokenAndIncludesMFA(t *testing.T) {
+	dir := t.TempDir()
+	cfg := statusFile(t, dir, "config", "config server\n\toption listen '127.0.0.1:9'\n")
+	ts, err := LoadTokens(filepath.Join(dir, "tokens"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.Mint("ops-mfa"); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := LoadMFA(filepath.Join(dir, "mfa"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _, err := ms.Enrol("ops-mfa", "openwrt-mcp", "router")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusFile(t, dir, "pending.json", `[{"token":"SECRET_ROLLBACK_TOKEN_XYZ","client":"ops-mfa","snapshot":"/etc/openwrt-mcp/snapshots/a.tar.gz","deadline":"2099-01-01T00:00:00Z","configs":["network"]}]`)
+
+	out := captureStdout(t, func() {
+		if err := reportStatus(cfg, dir, 10, true, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if strings.Contains(out, "SECRET_ROLLBACK_TOKEN_XYZ") {
+		t.Fatalf("status output leaked rollback confirm token:\n%s", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("status output leaked MFA secret:\n%s", out)
+	}
+	var rep statusReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Rollback == nil || !rep.Rollback.Active || len(rep.Rollback.Configs) != 1 {
+		t.Fatalf("expected active rollback metadata, got %+v", rep.Rollback)
+	}
+	if len(rep.Clients) != 1 || !rep.Clients[0].MFAEnrolled {
+		t.Fatalf("expected MFAEnrolled=true for ops-mfa, got %+v", rep.Clients)
+	}
+}

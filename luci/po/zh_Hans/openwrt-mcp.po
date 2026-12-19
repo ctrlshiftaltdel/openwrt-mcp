@@ -1,0 +1,166 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "OpenWrt MCP"
+msgstr "OpenWrt MCP"
+
+msgid "No entries"
+msgstr "暂无记录"
+
+msgid "Observer (Read-only)"
+msgstr "巡检（只读）"
+
+msgid "Operator"
+msgstr "配置管理"
+
+msgid "Administrator"
+msgstr "系统管理"
+
+msgid "Custom"
+msgstr "自定义"
+
+msgid "Unable to read OpenWrt MCP status."
+msgstr "无法读取 OpenWrt MCP 状态。"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Service action failed"
+msgstr "服务操作失败"
+
+msgid "Stopping or restarting the service discards pending approvals and interrupts MCP sessions."
+msgstr "停止或重启服务将清空待审批请求并中断当前 MCP 会话。"
+
+msgid "Restart"
+msgstr "重启"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Start"
+msgstr "启动"
+
+msgid "Disable autostart"
+msgstr "禁用开机自启"
+
+msgid "Enable autostart"
+msgstr "启用开机自启"
+
+msgid "Service status"
+msgstr "服务状态"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Version"
+msgstr "版本"
+
+msgid "Listen address"
+msgstr "监听地址"
+
+msgid "Autostart"
+msgstr "开机自启动"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Pending approvals"
+msgstr "待审批请求"
+
+msgid "Exec tool"
+msgstr "命令执行工具（exec）"
+
+msgid "Disabled (default)"
+msgstr "已禁用（默认）"
+
+msgid "Daemon memory (RSS) / CPU time"
+msgstr "服务内存（RSS）/ CPU 耗时"
+
+msgid "System available / total memory"
+msgstr "系统可用 / 总内存"
+
+msgid "System load average"
+msgstr "系统平均负载"
+
+msgid "Auto-rollback countdown"
+msgstr "自动回滚倒计时"
+
+msgid "Manage service status and inspect clients, policies, MFA, approvals, and audit records. Use a trusted SSH terminal for pairing, policy changes, and approvals."
+msgstr "管理服务启停与自启动，并查看客户端、权限策略、MFA、待审批计数及审计记录。客户端配对、策略修改和高危审批请通过受信任的 SSH 终端完成。"
+
+msgid "Paired clients"
+msgstr "已配对客户端"
+
+msgid "Client"
+msgstr "客户端"
+
+msgid "Profile"
+msgstr "权限级别"
+
+msgid "Policies"
+msgstr "策略数"
+
+msgid "Rate limit"
+msgstr "调用频率限制"
+
+msgid "Expires"
+msgstr "有效期"
+
+msgid "MFA"
+msgstr "MFA 状态"
+
+msgid "Never"
+msgstr "永不过期"
+
+msgid "Enrolled"
+msgstr "已启用"
+
+msgid "Not enrolled"
+msgstr "未启用"
+
+msgid "Configured policies"
+msgstr "已配置权限策略"
+
+msgid "Tools"
+msgstr "允许工具"
+
+msgid "Scope"
+msgstr "作用域"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Read-only whitelist"
+msgstr "固定只读白名单"
+
+msgid "Off"
+msgstr "未开启"
+
+msgid "Expired"
+msgstr "已过期"
+
+msgid "Restricted"
+msgstr "已受限"
+
+msgid "Recent operations"
+msgstr "最近操作记录"
+
+msgid "Time"
+msgstr "时间"
+
+msgid "Tool"
+msgstr "工具"
+
+msgid "Result"
+msgstr "结果"
+
+msgid "Recent denied requests"
+msgstr "最近拒绝记录"
