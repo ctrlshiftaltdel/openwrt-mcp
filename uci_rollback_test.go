@@ -229,11 +229,11 @@ func TestUCIStartupRecoveryAndFailedRecoveryPreservesData(t *testing.T) {
 		t.Fatal("expected committed change before recovery")
 	}
 
-	// Simulate restart with failing reload -> must preserve pending.json & snapshot!
-	installFakeUCIBin(t, cfgDir, logFile, "", "", true)
+	// Simulate restart where snapshot extraction fails (unwritable/missing config dir) ->
+	// must preserve pending.json & snapshot, mark RollbackFailed, and block uci_confirm!
 	s2 := &Server{
 		statePath:    stateDir,
-		uciConfigDir: cfgDir,
+		uciConfigDir: filepath.Join(stateDir, "does-not-exist"),
 		audit:        NewAuditor(filepath.Join(stateDir, "audit.jsonl"), 1),
 		pending:      map[string]*pendingApply{},
 	}
@@ -243,21 +243,34 @@ func TestUCIStartupRecoveryAndFailedRecoveryPreservesData(t *testing.T) {
 	}
 	raw, _ := os.ReadFile(s2.pendingPath())
 	var failed []*pendingApply
-	if err := json.Unmarshal(raw, &failed); err != nil || len(failed) != 1 || failed[0].LastError == "" {
-		t.Fatalf("expected failed entry with LastError preserved, got: %s", string(raw))
+	if err := json.Unmarshal(raw, &failed); err != nil || len(failed) != 1 || failed[0].LastError == "" || !failed[0].RollbackFailed {
+		t.Fatalf("expected failed entry with LastError and RollbackFailed preserved, got: %s", string(raw))
 	}
 	if _, err := os.Stat(failed[0].Snapshot); err != nil {
 		t.Fatalf("snapshot was deleted despite failed recovery: %v", err)
 	}
+	if _, _, err := s2.uciConfirm(context.Background(), "ops", failed[0].Token); err == nil || !strings.Contains(err.Error(), "automatic rollback failed") {
+		t.Fatalf("expected uciConfirm to refuse failed-rollback entry, got: %v", err)
+	}
 
 	// Now simulate healthy restart -> recovery succeeds and cleans up.
-	installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+	s2.uciConfigDir = cfgDir
+	s2.pending = map[string]*pendingApply{}
 	s2.recoverPending()
 	if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 		t.Fatalf("network not restored on recovery: %q", got)
 	}
 	if _, err := os.Stat(s2.pendingPath()); !os.IsNotExist(err) {
 		t.Fatal("pending.json should be removed after successful recovery")
+	}
+
+	// Verify uciChangeConfigs strips values and redactLogLine handles quoted & repeated secrets.
+	if cfgs := uciChangeConfigs("wireless.@wifi-iface[0].key='SuperSecretPSK'\n-network.lan.ipaddr\n"); strings.Join(cfgs, ",") != "network,wireless" {
+		t.Fatalf("unexpected uciChangeConfigs: %v", cfgs)
+	}
+	redactedLine := redactLogLine(`auth password="s1" and password='s2' and bearer tok123 bearer tok456`)
+	if strings.Contains(redactedLine, "s1") || strings.Contains(redactedLine, "s2") || strings.Contains(redactedLine, "tok123") || strings.Contains(redactedLine, "tok456") {
+		t.Fatalf("redactLogLine leaked secret: %s", redactedLine)
 	}
 
 	// Verify automatic timer rollback works end-to-end.
