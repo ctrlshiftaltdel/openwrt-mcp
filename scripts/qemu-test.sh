@@ -83,7 +83,10 @@ def main() -> None:
     work = tempfile.mkdtemp(prefix="qemu-openwrt-")
     try:
         img_raw = os.path.join(work, "openwrt.img")
-        subprocess.run(["sh", "-c", f'gzip -dc "{img_gz}" > "{img_raw}"'], check=True)
+        # OpenWrt combined .img.gz images include trailing zero padding; gzip exits 2 (warning) after full decompression.
+        gz_res = subprocess.run(["sh", "-c", f'gzip -dc "{img_gz}" > "{img_raw}"'])
+        if gz_res.returncode not in (0, 2) or os.path.getsize(img_raw) == 0:
+            raise RuntimeError(f"gzip decompression failed (rc={gz_res.returncode})")
         pkg_tar = os.path.join(work, "pkgs.tar")
         make_pkg_tar(dist_dir, pkg_tar)
 
@@ -137,15 +140,15 @@ def main() -> None:
                     timeout=90,
                 )
 
+            wait_up = f"ok=0; for i in $(seq 1 20); do if wget -qO- {base_url}/health 2>/dev/null | grep -q 'openwrt-mcp'; then ok=1; break; fi; sleep 1; done; if [ $ok -ne 1 ]; then logread | tail -n 30; ps; false; fi"
+            wait_down = f"ok=0; for i in $(seq 1 10); do if ! wget -qO- {base_url}/health >/dev/null 2>&1; then ok=1; break; fi; sleep 1; done; [ $ok -eq 1 ]"
             run_vm_cmd(
                 master_fd,
-                f"/etc/init.d/openwrt-mcp restart && sleep 2 && "
-                f"wget -qO- {base_url}/health | grep 'openwrt-mcp' && "
-                f"/etc/init.d/openwrt-mcp stop && sleep 1 && "
-                f"! wget -qO- {base_url}/health 2>/dev/null && "
-                f"/etc/init.d/openwrt-mcp start && sleep 2 && "
-                f"wget -qO- {base_url}/health | grep 'openwrt-mcp'",
+                f"/etc/init.d/openwrt-mcp restart && {wait_up} && "
+                f"/etc/init.d/openwrt-mcp stop && {wait_down} && "
+                f"/etc/init.d/openwrt-mcp start && {wait_up}",
                 "M_SERVICE",
+                timeout=90,
             )
 
             run_vm_cmd(
@@ -181,16 +184,17 @@ def main() -> None:
                 "tar -czf /etc/openwrt-mcp/snapshots/openwrt-mcp-rollback-qemutest.tar.gz -C /etc/config system && "
                 "echo '# CORRUPTED_BY_TEST' >> /etc/config/system && "
                 "printf '[{\"token\":\"qemutest\",\"client\":\"ops\",\"snapshot\":\"/etc/openwrt-mcp/snapshots/openwrt-mcp-rollback-qemutest.tar.gz\",\"deadline\":\"2099-01-01T00:00:00Z\",\"configs\":[\"system\"]}]' > /etc/openwrt-mcp/pending.json && "
-                "/etc/init.d/openwrt-mcp restart && sleep 2 && "
+                f"/etc/init.d/openwrt-mcp restart && {wait_up} && "
                 "! grep -q 'CORRUPTED_BY_TEST' /etc/config/system && "
                 "test ! -f /etc/openwrt-mcp/pending.json",
                 "M_RECOVERY",
+                timeout=90,
             )
 
             run_vm_cmd(
                 master_fd,
                 "sleep 3 && PID=$(pidof openwrt-mcp | awk '{print $1}') && "
-                "echo \"=== METRICS ($series) ===\" && "
+                f"echo \"=== METRICS ({series}) ===\" && "
                 "grep -E '^(Name|VmRSS|VmSize|Threads):' /proc/$PID/status && "
                 "cat /proc/$PID/stat | awk '{print \"utime_ticks=\"$14\" stime_ticks=\"$15}' && "
                 "RSS=$(awk '/^VmRSS:/{print $2}' /proc/$PID/status) && "
