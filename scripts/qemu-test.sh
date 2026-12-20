@@ -123,7 +123,7 @@ echo "=== STEP 4: LUCI & RPCD ==="
 openwrt-mcp status --luci | grep -q '"running":true'
 if [ -x /usr/libexec/rpcd/openwrt-mcp ]; then
   /usr/libexec/rpcd/openwrt-mcp list | grep -q 'enable'
-  echo '{}' | /usr/libexec/rpcd/openwrt-mcp call status | grep -q '"running":true'
+  echo '{{}}' | /usr/libexec/rpcd/openwrt-mcp call status | grep -q '"running":true'
   test -f /www/luci-static/resources/view/services/openwrt-mcp.js
   test -f /usr/lib/lua/luci/i18n/openwrt-mcp.zh-cn.lmo
 fi
