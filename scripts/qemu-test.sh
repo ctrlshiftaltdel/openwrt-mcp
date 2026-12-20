@@ -42,7 +42,7 @@ apk add --allow-untrusted --no-network /tmp/pkgs/luci-app-openwrt-mcp-*.noarch.a
 """
         upgrade_block = """
 echo '# CUSTOM_KEEP_MARKER' >> /etc/config/openwrt-mcp
-apk add --allow-untrusted --no-network --reinstall /tmp/pkgs/openwrt-mcp-*.x86_64.apk
+apk add --allow-untrusted --no-network --upgrade /tmp/pkgs/openwrt-mcp-*.x86_64.apk
 grep -q 'CUSTOM_KEEP_MARKER' /etc/config/openwrt-mcp
 """
         uninstall_block = """
