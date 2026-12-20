@@ -1,0 +1,15 @@
+{
+  "luci-app-openwrt-mcp": {
+    "description": "Inspect OpenWrt MCP status and manage service lifecycle",
+    "read": {
+      "ubus": {
+        "openwrt-mcp": ["status"]
+      }
+    },
+    "write": {
+      "ubus": {
+        "openwrt-mcp": ["start", "stop", "restart", "enable", "disable"]
+      }
+    }
+  }
+}

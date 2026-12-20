@@ -12,7 +12,55 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const defaultCmdTimeout = 30 * time.Second
+const (
+	defaultCmdTimeout = 30 * time.Second
+	maxCmdOutputBytes = 1 << 20 // 1 MiB cap per stream to prevent OOM on 2GB routers
+)
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+			b.truncated = true
+		} else {
+			b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return n, nil
+}
+
+func (b *limitedBuffer) String() string {
+	if b.truncated {
+		return b.buf.String() + "\n[command output truncated at 1 MiB]"
+	}
+	return b.buf.String()
+}
+
+type approvalCtxKey struct{}
+
+func withApprovalID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, approvalCtxKey{}, id)
+}
+
+func approvalIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(approvalCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
 
 // run executes argv directly -- never through a shell -- so there is no quoting or
 // injection surface regardless of what the model puts in the arguments.
@@ -23,8 +71,9 @@ func run(ctx context.Context, timeout time.Duration, argv ...string) (string, er
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	stdout := &limitedBuffer{limit: maxCmdOutputBytes}
+	stderr := &limitedBuffer{limit: maxCmdOutputBytes}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
 	out := stdout.String()
 	if e := strings.TrimSpace(stderr.String()); e != "" {
@@ -50,8 +99,9 @@ func runStdin(ctx context.Context, timeout time.Duration, stdin string, argv ...
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdin = strings.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	stdout := &limitedBuffer{limit: maxCmdOutputBytes}
+	stderr := &limitedBuffer{limit: maxCmdOutputBytes}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
 	out := stdout.String()
 	if e := strings.TrimSpace(stderr.String()); e != "" {
@@ -184,6 +234,9 @@ func uciGet(ctx context.Context, in uciGetIn) (string, string, error) {
 		}
 	}
 	out, err := run(ctx, defaultCmdTimeout, "uci", "show", sel)
+	if err == nil {
+		out = redactUCIShow(out)
+	}
 	return out, "read " + sel, err
 }
 
@@ -346,7 +399,7 @@ func (s *Server) newServerForClient(client string) *mcp.Server {
 			"section-level change; all must be covered by one policy.",
 		uciScopes,
 		func(ctx context.Context, in uciApplyIn) (string, string, error) {
-			return s.uciApply(ctx, in)
+			return s.uciApply(ctx, client, approvalIDFromContext(ctx), in)
 		})
 
 	addTool(s, srv, client, "uci_confirm",
@@ -354,7 +407,7 @@ func (s *Server) newServerForClient(client string) *mcp.Server {
 			"router is still reachable and behaving. Doing nothing is the safe default: the change reverts.",
 		func(in uciConfirmIn) []string { return nil },
 		func(ctx context.Context, in uciConfirmIn) (string, string, error) {
-			return s.uciConfirm(ctx, in.Token)
+			return s.uciConfirm(ctx, client, in.Token)
 		})
 
 	addTool(s, srv, client, "uci_get",
@@ -438,17 +491,20 @@ func (s *Server) newServerForClient(client string) *mcp.Server {
 				n = 2000
 			}
 			out, err := run(ctx, defaultCmdTimeout, "logread", "-l", fmt.Sprint(n))
-			if err == nil && in.Pattern != "" {
+			if err == nil {
 				var keep []string
 				for _, line := range strings.Split(out, "\n") {
-					if strings.Contains(line, in.Pattern) {
-						keep = append(keep, line)
+					if in.Pattern != "" && !strings.Contains(line, in.Pattern) {
+						continue
 					}
+					keep = append(keep, redactLogLine(line))
 				}
 				out = strings.Join(keep, "\n")
 			}
 			return out, fmt.Sprintf("%d lines", n), err
 		})
+
+	s.registerObserverTools(srv, client)
 
 	return srv
 }
@@ -477,7 +533,8 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 			started := time.Now()
 			scopes := scopeOf(in)
 			ev := AuditEvent{Time: nowISO(), Client: client, Tool: name, Scope: strings.Join(scopes, " ")}
-			if b, err := json.Marshal(in); err == nil {
+			// Arbitrary args may include credentials in positionals or "value".
+			if b, err := json.Marshal(in); err == nil && (name == "uci_get" || name == "ubus_list") {
 				var m any
 				if json.Unmarshal(b, &m) == nil {
 					ev.Args = m
@@ -499,7 +556,12 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 			// code it does nothing but record a failed attempt.
 			if name != "ubus_list" && name != "mfa_unlock" {
 				now := time.Now()
-				p, reason := s.cfg().AuthorisePolicy(client, name, scopes, now)
+				cfg := s.cfg()
+				if name == "exec" && !cfg.AllowExec {
+					const msg = "denied: exec is disabled by default (set option allow_exec '1' in /etc/config/openwrt-mcp to enable)"
+					return finish(errResult(msg), OutcomeDenied, "", msg)
+				}
+				p, reason := cfg.AuthorisePolicy(client, name, scopes, now)
 				if p == nil {
 					return finish(errResult(reason), OutcomeDenied, "", reason)
 				}
@@ -508,9 +570,31 @@ func addTool[In any](s *Server, srv *mcp.Server, client, name, desc string,
 				if r := s.mfaGate(p, client, name, now); r != "" {
 					return finish(errResult(r), OutcomeDenied, "", r)
 				}
+				if !safeQuery(name, in) {
+					if p.ReadOnly {
+						const msg = "inspection profile permits only fixed queries without arguments"
+						return finish(errResult(msg), OutcomeDenied, "", msg)
+					}
+					s.approvals.setTTL(cfg.ApprovalTTL)
+					id, err := s.approvals.check(client, name, in, now)
+					if err != nil {
+						ev.Approval = id
+						return finish(errResult(err.Error()), OutcomeDenied, "approval pending "+id, err.Error())
+					}
+					ev.Approval = id
+				}
 			}
 
-			out, summary, err := fn(ctx, in)
+			release, err := s.acquireSlot(ctx)
+			if err != nil {
+				return finish(errResult(err.Error()), OutcomeDenied, "", err.Error())
+			}
+			defer release()
+
+			out, summary, err := fn(withApprovalID(ctx, ev.Approval), in)
+			if ev.Approval != "" && summary == "" {
+				summary = "approved operation " + ev.Approval
+			}
 			if err != nil {
 				msg := err.Error()
 				if out != "" {

@@ -108,9 +108,12 @@ func splitUCI(line string) ([]string, bool) {
 // ---------------------------------------------------------------- policies
 
 type Policy struct {
+	Profile   string // "", "observer", "operator", "admin"
+	ReadOnly  bool
 	Client    string
 	Tools     []string
 	Scopes    []string // globs matched against a per-tool scope string
+	UCIScopes []string // optional explicit redacted uci_get scopes for observer profile
 	MaxPerMin int
 	Expires   time.Time // zero == never expires
 	Enabled   bool
@@ -125,20 +128,37 @@ type Policy struct {
 }
 
 type Config struct {
-	Listen     string
-	AuditPath  string
-	AuditMaxMB int
-	Policies   []*Policy
+	Listen           string
+	AuditPath        string
+	AuditMaxMB       int
+	AuditGenerations int
+	ApprovalTTL      time.Duration
+	AllowExec        bool
+	MaxConcurrent    int
+	MaxBodyBytes     int64
+	Policies         []*Policy
 }
 
 const (
-	defaultListen     = "127.0.0.1:8730"
-	defaultAuditPath  = "/etc/openwrt-mcp/audit.jsonl"
-	defaultAuditMaxMB = 16
+	defaultListen           = "127.0.0.1:8730"
+	defaultAuditPath        = "/etc/openwrt-mcp/audit.jsonl"
+	defaultAuditMaxMB       = 16
+	defaultAuditGenerations = 3
+	defaultMaxConcurrent    = 8
+	defaultMaxBodyBytes     = 256 << 10 // 256 KiB
 )
 
 func LoadConfig(configPath string) (*Config, error) {
-	c := &Config{Listen: defaultListen, AuditPath: defaultAuditPath, AuditMaxMB: defaultAuditMaxMB}
+	c := &Config{
+		Listen:           defaultListen,
+		AuditPath:        defaultAuditPath,
+		AuditMaxMB:       defaultAuditMaxMB,
+		AuditGenerations: defaultAuditGenerations,
+		ApprovalTTL:      defaultApprovalTTL,
+		AllowExec:        false,
+		MaxConcurrent:    defaultMaxConcurrent,
+		MaxBodyBytes:     defaultMaxBodyBytes,
+	}
 	f, err := os.Open(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -160,6 +180,28 @@ func LoadConfig(configPath string) (*Config, error) {
 			if v, err := strconv.Atoi(s.Options["audit_max_mb"]); err == nil && v > 0 {
 				c.AuditMaxMB = v
 			}
+			if v, err := strconv.Atoi(s.Options["audit_generations"]); err == nil && v > 0 && v <= 10 {
+				c.AuditGenerations = v
+			}
+			if v := s.Options["approval_ttl"]; v != "" {
+				if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
+					d := time.Duration(sec) * time.Second
+					if d >= minApprovalTTL && d <= maxApprovalTTL {
+						c.ApprovalTTL = d
+					}
+				} else if d, err := time.ParseDuration(v); err == nil && d >= minApprovalTTL && d <= maxApprovalTTL {
+					c.ApprovalTTL = d
+				}
+			}
+			if v := s.Options["allow_exec"]; v == "1" || strings.EqualFold(v, "true") {
+				c.AllowExec = true
+			}
+			if v, err := strconv.Atoi(s.Options["max_concurrent"]); err == nil && v > 0 && v <= 64 {
+				c.MaxConcurrent = v
+			}
+			if v, err := strconv.ParseInt(s.Options["max_body_bytes"], 10, 64); err == nil && v >= 4096 && v <= 4<<20 {
+				c.MaxBodyBytes = v
+			}
 		case "policy":
 			p, err := policyFromSection(s)
 			if err != nil {
@@ -171,11 +213,18 @@ func LoadConfig(configPath string) (*Config, error) {
 	return c, nil
 }
 
+// defaultOperatorScopes covers standard router config management without arbitrary system takeover.
+var defaultOperatorScopes = []string{
+	"dhcp.*", "network.*", "firewall.*",
+	"service.event", "uci.reload_config",
+}
+
 func policyFromSection(s uciSection) (*Policy, error) {
 	p := &Policy{
 		Client:    s.Options["client"],
-		Tools:     s.Lists["tools"],
-		Scopes:    s.Lists["scopes"],
+		Tools:     append([]string(nil), s.Lists["tools"]...),
+		Scopes:    append([]string(nil), s.Lists["scopes"]...),
+		UCIScopes: append([]string(nil), s.Lists["uci_scopes"]...),
 		MaxPerMin: 60,
 		Enabled:   s.Options["enabled"] != "0",
 	}
@@ -189,6 +238,57 @@ func policyFromSection(s uciSection) (*Policy, error) {
 	if v := s.Options["scopes"]; v != "" {
 		p.Scopes = append(p.Scopes, strings.Fields(v)...)
 	}
+	if v := s.Options["uci_scopes"]; v != "" {
+		p.UCIScopes = append(p.UCIScopes, strings.Fields(v)...)
+	}
+
+	profile := strings.ToLower(strings.TrimSpace(s.Options["profile"]))
+	switch profile {
+	case "readonly", "observer":
+		p.Profile = "observer"
+		p.ReadOnly = true
+		// Reject broad wildcards if someone attempted to widen a readonly profile.
+		for _, sc := range p.Scopes {
+			if strings.Contains(sc, "*") {
+				return nil, fmt.Errorf("observer/readonly profile forbids wildcard scope %q", sc)
+			}
+		}
+		p.Tools = append([]string{"ubus_call", "logread"}, observerTools...)
+		p.Scopes = append([]string(nil), readMethods...)
+		if len(p.UCIScopes) > 0 {
+			for _, sc := range p.UCIScopes {
+				if sc == "*" {
+					return nil, fmt.Errorf("observer/readonly profile forbids unrestricted uci_scopes '*'")
+				}
+			}
+			p.Tools = append(p.Tools, "uci_get")
+		}
+	case "operator":
+		p.Profile = "operator"
+		if len(p.Tools) == 0 {
+			p.Tools = append([]string{"ubus_call", "logread", "uci_get", "uci_apply", "uci_confirm"}, observerTools...)
+		}
+		if contains(p.Tools, "exec") {
+			return nil, fmt.Errorf("operator profile cannot grant 'exec'; use a short-lived admin profile")
+		}
+		if len(p.Scopes) == 0 {
+			p.Scopes = append(append([]string(nil), readMethods...), defaultOperatorScopes...)
+		} else {
+			p.Scopes = append(append([]string(nil), readMethods...), p.Scopes...)
+		}
+	case "admin":
+		p.Profile = "admin"
+		if s.Options["expires"] == "" {
+			return nil, fmt.Errorf("admin profile requires an explicit 'expires' timestamp (cannot be permanent)")
+		}
+		if len(p.Tools) == 0 {
+			return nil, fmt.Errorf("admin profile must explicitly list granted tools (least privilege)")
+		}
+	case "":
+	default:
+		return nil, fmt.Errorf("unknown profile %q", profile)
+	}
+
 	if len(p.Tools) == 0 {
 		return nil, fmt.Errorf("grants no tools")
 	}
@@ -235,6 +335,15 @@ func (p *Policy) NeedsMFA(tool string) bool {
 	return false
 }
 
+func (c *Config) inspectionOnly(client string) bool {
+	for _, p := range c.Policies {
+		if p.Client == client && p.Enabled && p.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
 // Authorise reports whether any single policy permits client/tool and covers *every*
 // scope in scopes. Denial is the default: a miss on any dimension falls through to the
 // next policy and, if none match, to a refusal. A policy can only ever *add* permission,
@@ -251,17 +360,24 @@ func (c *Config) Authorise(client, tool string, scopes []string, now time.Time) 
 // to know whether that grant additionally demands a second factor. Authorise remains as the
 // boolean form because most callers only ask "may I".
 func (c *Config) AuthorisePolicy(client, tool string, scopes []string, now time.Time) (*Policy, string) {
+	// A dedicated inspection identity must not inherit earlier write grants.
+	// Even after expiry it stays restricted until its profile is removed.
+	restricted := c.inspectionOnly(client)
 	var sawClientTool bool
 	var uncovered string
 	for _, p := range c.Policies {
-		if !p.Enabled || p.Client != client || !contains(p.Tools, tool) {
+		if (restricted && !p.ReadOnly) || !p.Enabled || p.Client != client || !contains(p.Tools, tool) {
 			continue
 		}
 		if !p.Expires.IsZero() && now.After(p.Expires) {
 			continue
 		}
 		sawClientTool = true
-		if miss, ok := firstUncovered(p.Scopes, scopes); !ok {
+		activeScopes := p.Scopes
+		if p.ReadOnly && tool == "uci_get" {
+			activeScopes = p.UCIScopes
+		}
+		if miss, ok := firstUncovered(activeScopes, scopes); !ok {
 			uncovered = miss
 			continue
 		}

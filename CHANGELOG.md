@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.6.0
+
+首个面向原生 OpenWrt 主路由器（重点优化 Intel Celeron J3160 / `x86_64` / 2GB RAM）的自维护版本，涵盖双格式构建发布、原生 LuCI 管理界面、三级权限与高危审批、持久化 UCI 事务回滚与 11 个只读巡检工具。
+
+### Added
+
+- **多架构双格式构建与发布体系（P0-1）**：
+  - 支持 `x86_64`（`GOAMD64=v1`，兼容无 AVX2 的 J3160）与 `aarch64_cortex-a53` 静态链接二进制（`CGO_ENABLED=0`）。
+  - 同时产出 OpenWrt 24.10 原生 IPK（opkg）与 OpenWrt 25.12 官方 SDK `apk mkpkg` 原生 APK v3 安装包，并拆分独立的 `luci-app-openwrt-mcp` 软件包。
+  - 提供统一 `Makefile` 目标（`make test`、`make build`、`make ipk`、`make apk`、`make release`）、产物校验脚本 `scripts/verify-pkg.sh`、`SHA256SUMS` 与 GitHub Actions（CI + OpenWrt 24.10/25.12 QEMU 实测 + Tag 自动 Release）。
+- **原生 OpenWrt LuCI 管理界面（P0-2）**：
+  - 独立打包为 `luci-app-openwrt-mcp`，提供现代 LuCI JS View + rpcd 接口、读/写 ACL 分离与简体中文/英文双语支持（含 `.po` 到 `.lmo` 自动编译）。
+  - 展示服务状态、版本、监听地址、CPU/内存占用、开机自启、已配对客户端、权限级别、MFA 状态、待审批数量、自动回滚倒计时、最近操作与拒绝记录；支持启动/停止/重启/自启开关及本地审批操作，且不向浏览器返回任何凭证或令牌。
+  - 完整保留上游 GL.iNet 界面兼容。
+- **三级权限模型与人工审批加固（P0-3）**：
+  - 新增 `observer`（明确白名单，禁用宽泛通配符）、`operator`、`admin` 三级权限模板；全局 `allow_exec` 默认关闭（`0`）。
+  - 审批绑定客户端、工具名与规范化参数指纹，单次消费、默认 120s 可配置 TTL、支持拒绝与主动撤销（`approval revoke`）、单客户端/全局队列上限、服务重启自动失效、执行前二次鉴权、审计日志关联 `approval_id`，管理 Socket 权限收紧为 `0600`。
+- **11 个高层只读巡检 MCP 工具（P1-1）**：
+  - 新增 `system_status`、`network_status`、`interface_status`、`dhcp_leases`、`routing_table`、`dns_status`、`firewall_status`、`ipv6_status`、`service_status`、`system_logs`、`resource_usage`，返回结构化 JSON、支持长度/条数限制与缺失组件优雅降级，并内置 UCI/日志敏感字段脱敏。
+- **J3160 + 2GB RAM 资源优化（P1-2）**：
+  - 新增并发请求信号量（`max_concurrent`）、HTTP 请求体上限（`max_body_bytes`）、单次命令输出上限（1 MiB `limitedBuffer`）与多代审计日志轮转。
+
+### Fixed & Hardened
+
+- **UCI 配置事务与回滚可靠性（P0-4）**：
+  - 回滚快照从 `/tmp` 迁移至持久目录（`statePath/snapshots/`），采用 fsync 原子写前日志 `pending.json`，确保异常退出与重启后可恢复未确认配置。
+  - 引入 `uciMu` 写互斥锁与 `rollingBack` 保护，多配置分阶段提交失败时全量回滚，恢复失败时保留现场快照供人工恢复。
+  - `uci_confirm` 绑定原操作客户端身份，并防止审批等待耗时挤占回滚倒计时。
+
 ## v0.5.0
 
 **Issue a WireGuard client and show a QR to scan it**, plus `uci_get` to read configuration
