@@ -61,7 +61,13 @@ fail() {{
   echo "QEMU_TEST_RESULT:FAIL"
   exit 1
 }}
-trap fail ERR 2>/dev/null || true
+PASSED=0
+on_exit() {{
+  if [ "$PASSED" -ne 1 ]; then
+    fail
+  fi
+}}
+trap on_exit EXIT
 
 wait_up() {{
   i=0
@@ -152,6 +158,7 @@ echo "=== STEP 7: UPGRADE & CONFIG PRESERVATION ==="
 echo "=== STEP 8: UNINSTALL ==="
 {uninstall_block}
 
+PASSED=1
 echo "QEMU_TEST_RESULT:PASS"
 """
 
@@ -239,7 +246,7 @@ def main() -> None:
             read_until(master_fd, [b"root@OpenWrt:", b"# "], 30)
 
             # Single short command over serial avoids 16550 UART FIFO truncation.
-            os.write(master_fd, b"tar -xf /dev/sdb -C /tmp && (sh /tmp/run_test.sh || echo QEMU_TEST_RESULT:FAIL)\n")
+            os.write(master_fd, b"tar -xf /dev/sdb -C /tmp && sh /tmp/run_test.sh\n")
             _, matched = read_until(master_fd, [b"QEMU_TEST_RESULT:PASS", b"QEMU_TEST_RESULT:FAIL"], 240)
             if matched != b"QEMU_TEST_RESULT:PASS":
                 raise RuntimeError(f"QEMU OpenWrt {series} test failed inside guest")
