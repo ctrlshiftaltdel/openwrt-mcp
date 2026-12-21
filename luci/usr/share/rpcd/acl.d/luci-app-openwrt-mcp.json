@@ -8,7 +8,7 @@
     },
     "write": {
       "ubus": {
-        "openwrt-mcp": ["start", "stop", "restart", "enable", "disable"]
+        "openwrt-mcp": ["start", "stop", "restart", "enable", "disable", "check_update", "update"]
       }
     }
   }

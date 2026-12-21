@@ -8,17 +8,17 @@ const menu = JSON.parse(fs.readFileSync('luci/usr/share/luci/menu.d/luci-app-ope
 
 // 1. Strict ACL separation: read-only vs lifecycle write methods; no exec/approve exposed.
 assert.deepEqual(acl.read.ubus, { 'openwrt-mcp': ['status'] });
-assert.deepEqual(acl.write.ubus, { 'openwrt-mcp': ['start', 'stop', 'restart', 'enable', 'disable'] });
+assert.deepEqual(acl.write.ubus, { 'openwrt-mcp': ['start', 'stop', 'restart', 'enable', 'disable', 'check_update', 'update'] });
 assert.deepEqual(menu.depends.acl, ['luci-app-openwrt-mcp']);
 
 // 2. rpcd exec plugin whitelist checks.
 const run = (...args) => require('node:child_process').spawnSync(plugin, args, { input: '{}', encoding: 'utf8' });
-assert.deepEqual(Object.keys(JSON.parse(run('list').stdout)), ['status', 'start', 'stop', 'restart', 'enable', 'disable']);
+assert.deepEqual(Object.keys(JSON.parse(run('list').stdout)), ['status', 'start', 'stop', 'restart', 'enable', 'disable', 'check_update', 'update']);
 assert.equal(run('call', 'approve').status, 1);
 assert.equal(run('call', 'exec').status, 1);
 assert.equal(run('call', ';id').status, 1);
 
-// 3. View rendering, XSS escaping, write-permission gating, MFA/rollback/resources display.
+// 3. View rendering, XSS escaping, write-permission gating, MFA/rollback/resources/update display.
 const source = fs.readFileSync('luci/www/luci-static/resources/view/' + menu.action.path + '.js', 'utf8');
 const data = {
 	version: '0.6.0',
@@ -29,6 +29,7 @@ const data = {
 	pending_approvals: 2,
 	rollback: { active: true, configs: ['network'], deadline: '2026-12-19T12:05:00Z', remaining_sec: 45 },
 	resources: { daemon_rss_kb: 12288, daemon_cpu_sec: 0.42, system_mem_total_kb: 2097152, system_mem_available_kb: 1572864, loadavg: ['0.10', '0.08', '0.05'] },
+	update: { auto_update: true, interval: '7d', repo: 'ctrlshiftaltdel/openwrt-mcp', latest_version: '0.7.0', update_available: true, last_check: '2026-12-21T00:00:00Z' },
 	clients: [{ name: '<script>', profile: 'observer', policies: 1, max_per_min: 60, mfa_enrolled: true }],
 	policies: [{ client: 'observer', enabled: true, readonly: true, max_per_min: 60 }],
 	audit: [{ time: '2026-12-19T12:00:00Z', client: 'observer', tool: 'system_status', outcome: 'OK' }],
@@ -55,11 +56,13 @@ for (const write of [false, true]) {
 	assert.ok(rendered.includes('45s'), 'missing rollback countdown');
 	assert.ok(rendered.includes('12.0 MB'), 'missing daemon RSS');
 	assert.ok(rendered.includes('DENIED'), 'missing denied audit table');
-	assert.deepEqual(buttons, write ? ['Refresh', 'Restart', 'Stop', 'Disable autostart'] : ['Refresh']);
+	assert.ok(rendered.includes('Enabled (7d)'), 'missing auto-update interval display');
+	assert.ok(rendered.includes('0.7.0 (Update available)'), 'missing latest version display');
+	assert.deepEqual(buttons, write ? ['Refresh', 'Restart', 'Stop', 'Disable autostart', 'Check for updates', 'Update now'] : ['Refresh']);
 
 	buttons.length = 0;
 	page.render({ version: '0.6.0', running: false, autostart: false });
-	assert.deepEqual(buttons, write ? ['Refresh', 'Start', 'Enable autostart'] : ['Refresh']);
+	assert.deepEqual(buttons, write ? ['Refresh', 'Start', 'Enable autostart', 'Check for updates'] : ['Refresh']);
 }
 
 // 4. Verify Simplified Chinese .po file covers every _(...) string in the LuCI view.

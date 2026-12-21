@@ -13,6 +13,10 @@ config server
 	# Concurrency and request body limits for resource-constrained routers.
 	option max_concurrent '8'
 	option max_body_bytes '262144'
+	# Automatic updates from GitHub Releases (default: enabled, every 7 days).
+	option auto_update '1'
+	option update_interval '7d'
+	option update_repo 'ctrlshiftaltdel/openwrt-mcp'
 
 # No policies by default: every gated tool is denied until you grant it.
 # ubus_list is the one exception -- introspection is always permitted, so an agent

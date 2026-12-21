@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -201,11 +203,131 @@ func main() {
 		must(fs.Parse(args[1:]))
 		must(reportStatus(*configPath, *statePath, *lines, *asJSON || *luci, *luci))
 
+	case "update":
+		must(runUpdateCLI(*configPath, *statePath, args[1:]))
+
 	case "version":
 		fmt.Printf("openwrt-mcp %s\n", version)
 
 	default:
 		die("unknown command %q", args[0])
+	}
+}
+
+func runUpdateCLI(configPath, statePath string, args []string) error {
+	sub := "apply"
+	subArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		subArgs = args[1:]
+	}
+	cfg, err := LoadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	audit := NewAuditorWithGenerations(cfg.AuditPath, cfg.AuditMaxMB, cfg.AuditGenerations)
+	updater := NewUpdater(configPath, statePath, audit)
+
+	switch sub {
+	case "check":
+		fs := flag.NewFlagSet("update check", flag.ExitOnError)
+		asJSON := fs.Bool("json", false, "emit JSON")
+		_ = fs.Parse(subArgs)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		res, err := updater.Check(ctx, cfg)
+		if *asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(res)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Println(res.Message)
+		return nil
+
+	case "apply":
+		fs := flag.NewFlagSet("update apply", flag.ExitOnError)
+		force := fs.Bool("force", false, "reinstall even if already on latest version")
+		asJSON := fs.Bool("json", false, "emit JSON")
+		_ = fs.Parse(subArgs)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		res, err := updater.Apply(ctx, cfg, *force)
+		if *asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(res)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Println(res.Message)
+		return nil
+
+	case "status":
+		fs := flag.NewFlagSet("update status", flag.ExitOnError)
+		asJSON := fs.Bool("json", false, "emit JSON")
+		_ = fs.Parse(subArgs)
+		rep := buildUpdateReport(cfg, statePath)
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(rep)
+		}
+		state := "disabled"
+		if rep.AutoUpdate {
+			state = fmt.Sprintf("enabled (every %s)", rep.Interval)
+		}
+		fmt.Printf("auto-update: %s\n", state)
+		fmt.Printf("repository:  %s\n", rep.Repo)
+		fmt.Printf("current:     %s\n", version)
+		if rep.LatestVersion != "" {
+			fmt.Printf("latest:      %s", rep.LatestVersion)
+			if rep.UpdateAvailable {
+				fmt.Print(" (update available)")
+			}
+			fmt.Println()
+		}
+		if rep.InstallMethod != "" {
+			fmt.Printf("method:      %s\n", rep.InstallMethod)
+		}
+		if rep.LastCheck != "" {
+			fmt.Printf("last check:  %s (%s)\n", rep.LastCheck, rep.LastStatus)
+		}
+		if rep.LastUpdate != "" {
+			fmt.Printf("last update: %s\n", rep.LastUpdate)
+		}
+		if rep.LastError != "" {
+			fmt.Printf("last error:  %s\n", rep.LastError)
+		}
+		return nil
+
+	case "config":
+		fs := flag.NewFlagSet("update config", flag.ExitOnError)
+		enable := fs.Bool("enable", false, "enable automatic updates")
+		disable := fs.Bool("disable", false, "disable automatic updates")
+		interval := fs.String("interval", "", "check interval, e.g. 7d, 24h, or integer days")
+		repo := fs.String("repo", "", "GitHub owner/repo for releases")
+		_ = fs.Parse(subArgs)
+		if *enable && *disable {
+			return fmt.Errorf("cannot combine --enable and --disable")
+		}
+		var enabledPtr *bool
+		if *enable {
+			v := true
+			enabledPtr = &v
+		} else if *disable {
+			v := false
+			enabledPtr = &v
+		}
+		if err := setUpdateConfig(configPath, enabledPtr, *interval, *repo); err != nil {
+			return err
+		}
+		fmt.Println("auto-update settings saved; daemon reloads automatically")
+		return nil
+
+	default:
+		return fmt.Errorf("usage: openwrt-mcp update [check|apply|status|config]")
 	}
 }
 
@@ -330,6 +452,7 @@ func usage() {
   policies                                    show current grants
   status   [--json] [--audit N]                daemon state, pairings, grants, recent audit
   mfa      enrol <client> [device] | status   optional TOTP second factor for gated tools
+  update   [check|apply|status|config]        check, install, or configure GitHub auto-updates
   version
 
 Reach it from a workstation with:

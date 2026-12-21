@@ -129,6 +129,7 @@ type Policy struct {
 
 type Config struct {
 	Listen           string
+	AllowLAN         bool
 	AuditPath        string
 	AuditMaxMB       int
 	AuditGenerations int
@@ -136,6 +137,9 @@ type Config struct {
 	AllowExec        bool
 	MaxConcurrent    int
 	MaxBodyBytes     int64
+	AutoUpdate       bool
+	UpdateInterval   time.Duration
+	UpdateRepo       string
 	Policies         []*Policy
 }
 
@@ -146,6 +150,11 @@ const (
 	defaultAuditGenerations = 3
 	defaultMaxConcurrent    = 8
 	defaultMaxBodyBytes     = 256 << 10 // 256 KiB
+	defaultAutoUpdate       = true
+	defaultUpdateInterval   = 7 * 24 * time.Hour
+	minUpdateInterval       = time.Hour
+	maxUpdateInterval       = 365 * 24 * time.Hour
+	defaultUpdateRepo       = "ctrlshiftaltdel/openwrt-mcp"
 )
 
 func LoadConfig(configPath string) (*Config, error) {
@@ -158,6 +167,9 @@ func LoadConfig(configPath string) (*Config, error) {
 		AllowExec:        false,
 		MaxConcurrent:    defaultMaxConcurrent,
 		MaxBodyBytes:     defaultMaxBodyBytes,
+		AutoUpdate:       defaultAutoUpdate,
+		UpdateInterval:   defaultUpdateInterval,
+		UpdateRepo:       defaultUpdateRepo,
 	}
 	f, err := os.Open(configPath)
 	if err != nil {
@@ -173,6 +185,14 @@ func LoadConfig(configPath string) (*Config, error) {
 		case "server":
 			if v := s.Options["listen"]; v != "" {
 				c.Listen = v
+			}
+			if v, ok := s.Options["allow_lan"]; ok && v != "" {
+				switch strings.ToLower(strings.TrimSpace(v)) {
+				case "1", "true", "on", "yes":
+					c.AllowLAN = true
+				case "0", "false", "off", "no":
+					c.AllowLAN = false
+				}
 			}
 			if v := s.Options["audit"]; v != "" {
 				c.AuditPath = v
@@ -202,6 +222,24 @@ func LoadConfig(configPath string) (*Config, error) {
 			if v, err := strconv.ParseInt(s.Options["max_body_bytes"], 10, 64); err == nil && v >= 4096 && v <= 4<<20 {
 				c.MaxBodyBytes = v
 			}
+			if v, ok := s.Options["auto_update"]; ok && v != "" {
+				switch strings.ToLower(strings.TrimSpace(v)) {
+				case "0", "false", "off", "no":
+					c.AutoUpdate = false
+				case "1", "true", "on", "yes":
+					c.AutoUpdate = true
+				}
+			}
+			if v := s.Options["update_interval"]; v != "" {
+				if d, err := parseUpdateInterval(v); err == nil {
+					c.UpdateInterval = d
+				}
+			}
+			if v := strings.TrimSpace(s.Options["update_repo"]); v != "" {
+				if err := validateUpdateRepo(v); err == nil {
+					c.UpdateRepo = v
+				}
+			}
 		case "policy":
 			p, err := policyFromSection(s)
 			if err != nil {
@@ -211,6 +249,62 @@ func LoadConfig(configPath string) (*Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// parseUpdateInterval accepts integer days (e.g. "7") or duration strings (e.g. "7d", "24h").
+func parseUpdateInterval(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty update interval")
+	}
+	var d time.Duration
+	if days, err := strconv.Atoi(s); err == nil {
+		d = time.Duration(days) * 24 * time.Hour
+	} else {
+		var err error
+		d, err = parseDuration(s)
+		if err != nil {
+			return 0, fmt.Errorf("invalid update interval %q: %w", s, err)
+		}
+	}
+	if d < minUpdateInterval || d > maxUpdateInterval {
+		return 0, fmt.Errorf("update interval %q out of range (allowed: %s to %s)", s, minUpdateInterval, formatUpdateInterval(maxUpdateInterval))
+	}
+	return d, nil
+}
+
+func formatUpdateInterval(d time.Duration) string {
+	if d <= 0 {
+		d = defaultUpdateInterval
+	}
+	if d%(24*time.Hour) == 0 {
+		return fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+	}
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	return d.String()
+}
+
+func validateUpdateRepo(repo string) error {
+	repo = strings.TrimSpace(repo)
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("invalid update_repo %q: want owner/repo", repo)
+	}
+	for _, p := range parts {
+		if p == "." || p == ".." || strings.Contains(p, "..") {
+			return fmt.Errorf("invalid update_repo %q", repo)
+		}
+		for _, r := range p {
+			valid := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+				(r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+			if !valid {
+				return fmt.Errorf("invalid character in update_repo %q", repo)
+			}
+		}
+	}
+	return nil
 }
 
 // defaultOperatorScopes covers standard router config management without arbitrary system takeover.

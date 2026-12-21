@@ -253,3 +253,41 @@ func TestAppendPolicyRoundTrips(t *testing.T) {
 		t.Fatal("scope outside the grant was authorised")
 	}
 }
+
+func TestAllowLANConfigAndValidation(t *testing.T) {
+	cfg := parse(t, `
+config server
+	option listen '192.168.11.1:8730'
+	option allow_lan '1'
+`)
+	if !cfg.AllowLAN {
+		t.Fatal("expected AllowLAN to be true")
+	}
+	if err := validateListenAddr("127.0.0.1:8730", false); err != nil {
+		t.Fatalf("loopback should always be allowed: %v", err)
+	}
+	if err := validateListenAddr("192.168.11.1:8730", false); err == nil {
+		t.Fatal("expected LAN IP to be rejected when allow_lan is false")
+	}
+	if err := validateListenAddr("192.168.11.1:8730", true); err != nil {
+		t.Fatalf("expected private LAN IP to be allowed when allow_lan is true: %v", err)
+	}
+	if err := validateListenAddr("0.0.0.0:8730", true); err == nil {
+		t.Fatal("expected wildcard address 0.0.0.0 to be rejected even when allow_lan is true")
+	}
+	if err := validateListenAddr("8.8.8.8:8730", true); err == nil {
+		t.Fatal("expected public IP to be rejected even when allow_lan is true")
+	}
+	if !isAllowedOrigin("127.0.0.1:3000", false) {
+		t.Fatal("loopback origin should be allowed")
+	}
+	if isAllowedOrigin("192.168.11.10:3000", false) {
+		t.Fatal("LAN origin should be rejected when allow_lan is false")
+	}
+	if !isAllowedOrigin("192.168.11.10:3000", true) {
+		t.Fatal("LAN origin should be allowed when allow_lan is true")
+	}
+	if isAllowedOrigin("203.0.113.10:3000", true) {
+		t.Fatal("public origin should always be rejected")
+	}
+}

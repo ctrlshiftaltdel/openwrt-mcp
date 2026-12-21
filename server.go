@@ -160,7 +160,7 @@ func (s *Server) limitBody(next http.Handler) http.Handler {
 func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Browser defence: a page in a local browser must not be able to drive the router.
-		if o := r.Header.Get("Origin"); o != "" && !isLoopbackOrigin(o) {
+		if o := r.Header.Get("Origin"); o != "" && !isAllowedOrigin(o, s.cfg().AllowLAN) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -196,25 +196,60 @@ func (s *Server) getServer(r *http.Request) *mcp.Server {
 	return srv
 }
 
-func isLoopbackOrigin(o string) bool {
+func isAllowedOrigin(o string, allowLAN bool) bool {
 	o = strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://")
 	if h, _, err := net.SplitHostPort(o); err == nil {
 		o = h
 	}
-	return o == "localhost" || net.ParseIP(o).IsLoopback()
+	if o == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(o)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	return allowLAN && isAllowedLANIP(ip)
+}
+
+func isAllowedLANIP(ip net.IP) bool {
+	return ip != nil && (ip.IsPrivate() || ip.IsLinkLocalUnicast())
+}
+
+func validateListenAddr(listen string, allowLAN bool) error {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("bad listen address %q: %w", listen, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("bad listen host %q in %q", host, listen)
+	}
+	if ip.IsLoopback() {
+		return nil
+	}
+	if !allowLAN {
+		return fmt.Errorf("listen address %q is not loopback; set option allow_lan '1' to bind a private LAN IP (or reach it with: ssh -L %s:%s root@router)", listen, listen, listen)
+	}
+	if !isAllowedLANIP(ip) {
+		return fmt.Errorf("listen address %q is not loopback or a private LAN IP; refusing to bind public/wildcard address", listen)
+	}
+	return nil
 }
 
 func (s *Server) Serve() error {
 	cfg := s.cfg()
-	// Refuse to bind anything but loopback. This is a deliberate hard stop rather than a
-	// default: reaching the router is SSH's job, and a mis-edited config must not silently
-	// expose a root-equivalent RPC surface to the LAN.
-	host, _, err := net.SplitHostPort(cfg.Listen)
-	if err != nil {
-		return fmt.Errorf("bad listen address %q: %w", cfg.Listen, err)
+	// Default to loopback-only. Non-loopback binding requires an explicit allow_lan opt-in
+	// and is restricted to private/link-local LAN IPs so WAN exposure remains blocked.
+	if err := validateListenAddr(cfg.Listen, cfg.AllowLAN); err != nil {
+		return err
 	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("listen address %q is not loopback; openwrt-mcp refuses to bind a routable address (reach it with: ssh -L %s:%s root@router)", cfg.Listen, cfg.Listen, cfg.Listen)
+	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() {
+			log.Printf("openwrt-mcp: WARNING: allow_lan enabled; listening on %s (restrict access to trusted LAN)", cfg.Listen)
+		}
 	}
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -226,8 +261,15 @@ func (s *Server) Serve() error {
 		return fmt.Errorf("approval socket: %w", err)
 	}
 	defer control.Close()
-	log.Printf("openwrt-mcp %s listening on %s (%d policies, %d paired clients)",
-		version, cfg.Listen, len(cfg.Policies), len(s.tokens.Clients()))
+
+	updateCtx, cancelUpdate := context.WithCancel(context.Background())
+	defer cancelUpdate()
+	updater := NewUpdater(s.configPath, s.statePath, s.audit)
+	updater.isBusyFunc = s.hasPendingRollback
+	go updater.RunScheduler(updateCtx, s.cfg)
+
+	log.Printf("openwrt-mcp %s listening on %s (%d policies, %d paired clients, auto_update=%v every %s)",
+		version, cfg.Listen, len(cfg.Policies), len(s.tokens.Clients()), cfg.AutoUpdate, formatUpdateInterval(cfg.UpdateInterval))
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -235,6 +277,16 @@ func (s *Server) Serve() error {
 		MaxHeaderBytes:    64 << 10,
 	}
 	return srv.Serve(ln)
+}
+
+func (s *Server) hasPendingRollback() (bool, string) {
+	s.mu.RLock()
+	n := len(s.pending)
+	s.mu.RUnlock()
+	if n > 0 {
+		return true, "UCI rollback countdown is active"
+	}
+	return false, ""
 }
 
 // ---------------------------------------------------------------- uci apply/rollback

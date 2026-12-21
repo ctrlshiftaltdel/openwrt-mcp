@@ -16,6 +16,7 @@
 - **高可靠 UCI 事务与回滚**：快照持久化在 `/etc/openwrt-mcp/snapshots/`（非易失 `/tmp`），提交前写前记录 `pending.json`，串行化防并发冲突，部分失败全量回滚，路由器异常断电或重启后自动恢复。
 - **原生 LuCI 管理界面**：独立 `luci-app-openwrt-mcp` 软件包，严格区分只读与管理 ACL，支持简体中文与英文，展示服务状态/启停/自启、已配对客户端、权限与速率限制、MFA、待审批计数、自动回滚倒计时、CPU/内存占用及操作/拒绝日志。
 - **11 个高层只读运维工具**：`system_status`、`network_status`、`interface_status`、`dhcp_leases`、`routing_table`、`dns_status`、`firewall_status`、`ipv6_status`、`service_status`、`system_logs`、`resource_usage`。
+- **GitHub 自动更新**：内置后台定时检查与自动更新（默认每 `7d` 一次，可配置关闭或修改周期），自动识别 `apk` / `opkg` / 独立二进制安装方式，强制校验 GitHub Release `SHA256SUMS`，并在 UCI 回滚倒计时期间自动延后更新。
 
 ## 快速开始
 
@@ -29,6 +30,12 @@ apk add --allow-untrusted openwrt-mcp-0.6.0-r1.x86_64.apk luci-app-openwrt-mcp-0
 # 初始化只读巡检客户端
 openwrt-mcp pair codex-obs
 openwrt-mcp observer codex-obs 30d
+
+# 查看或调整自动更新（默认 7 天一次）
+openwrt-mcp update status
+openwrt-mcp update config --interval 7d
+openwrt-mcp update check
+openwrt-mcp update
 ```
 
 在电脑端建立 SSH 隧道连接：

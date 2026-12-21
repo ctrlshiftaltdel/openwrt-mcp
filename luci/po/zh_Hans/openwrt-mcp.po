@@ -164,3 +164,24 @@ msgstr "结果"
 
 msgid "Recent denied requests"
 msgstr "最近拒绝记录"
+
+msgid "Check for updates"
+msgstr "检查更新"
+
+msgid "Update now"
+msgstr "立即更新"
+
+msgid "Auto-update"
+msgstr "自动更新"
+
+msgid "Latest version"
+msgstr "最新版本"
+
+msgid "Update available"
+msgstr "发现新版本"
+
+msgid "Up to date"
+msgstr "已是最新"
+
+msgid "Last update check"
+msgstr "上次检查更新"

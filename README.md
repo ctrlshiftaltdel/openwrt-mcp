@@ -16,6 +16,7 @@ Maintained fork of [GlassOnTin/openwrt-mcp](https://github.com/GlassOnTin/openwr
 - **Reliable UCI Transactions & Rollback**: Persistent snapshots under `/etc/openwrt-mcp/snapshots/`, write-ahead `pending.json`, serialized writes, multi-config rollback on partial failure, client-bound `uci_confirm`, and automatic recovery after daemon crash or router reboot.
 - **Native LuCI Management UI**: Separate `luci-app-openwrt-mcp` package with read/write rpcd ACL separation, English & Simplified Chinese (`zh_Hans`) translations, service/autostart controls, client/policy/MFA overview, pending approvals count, rollback countdown, resource usage, and audit/denial logs.
 - **11 High-Level Observer Tools**: `system_status`, `network_status`, `interface_status`, `dhcp_leases`, `routing_table`, `dns_status`, `firewall_status`, `ipv6_status`, `service_status`, `system_logs`, and `resource_usage`.
+- **GitHub Auto-Update**: Built-in background updater (enabled by default, every `7d`, configurable via UCI or CLI) that fetches the latest GitHub Release, verifies `SHA256SUMS`, automatically matches `apk`, `opkg`, or standalone binary installs (including `luci-app-openwrt-mcp` when installed), and defers updates if a UCI rollback is active.
 
 ## Quick Start
 
@@ -29,6 +30,12 @@ apk add --allow-untrusted openwrt-mcp-0.6.0-r1.x86_64.apk luci-app-openwrt-mcp-0
 # Pair a read-only observer client
 openwrt-mcp pair codex-obs
 openwrt-mcp observer codex-obs 30d
+
+# Inspect or configure automatic updates (default: every 7d)
+openwrt-mcp update status
+openwrt-mcp update config --interval 7d
+openwrt-mcp update check
+openwrt-mcp update
 ```
 
 Connect from your workstation over an SSH tunnel:

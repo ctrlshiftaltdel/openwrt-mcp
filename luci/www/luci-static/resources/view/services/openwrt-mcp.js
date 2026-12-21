@@ -13,7 +13,9 @@ const commands = {
 	stop: method('stop'),
 	restart: method('restart'),
 	enable: method('enable'),
-	disable: method('disable')
+	disable: method('disable'),
+	check_update: method('check_update'),
+	update: method('update')
 };
 
 function text(value) {
@@ -78,7 +80,7 @@ return view.extend({
 				try {
 					const result = await commands[name]();
 					if (!result || !result.ok)
-						throw new Error(_('Service action failed'));
+						throw new Error((result && result.error) || _('Service action failed'));
 					window.setTimeout(() => window.location.reload(), 1200);
 				}
 				catch (err) {
@@ -102,6 +104,11 @@ return view.extend({
 		else
 			addAction('enable', _('Enable autostart'), null);
 
+		const upd = data.update || null;
+		addAction('check_update', _('Check for updates'), null);
+		if (upd && upd.update_available)
+			addAction('update', _('Update now'), _('Update now') + '? ' + stopWarn);
+
 		const res = data.resources || {};
 		const loadStr = (res.loadavg && res.loadavg.length) ? res.loadavg.join(' / ') : '—';
 		const memStr = res.system_mem_total_kb
@@ -121,6 +128,21 @@ return view.extend({
 			kvRow(_('System available / total memory'), memStr),
 			kvRow(_('System load average'), loadStr)
 		];
+
+		if (upd) {
+			const autoUpdateStr = upd.auto_update
+				? _('Enabled') + ' (' + (upd.interval || '7d') + ')'
+				: _('Disabled');
+			overviewRows.push(kvRow(_('Auto-update'), autoUpdateStr));
+			if (upd.latest_version) {
+				const latestStr = upd.update_available
+					? upd.latest_version + ' (' + _('Update available') + ')'
+					: upd.latest_version + ' (' + _('Up to date') + ')';
+				overviewRows.push(kvRow(_('Latest version'), latestStr));
+			}
+			if (upd.last_check)
+				overviewRows.push(kvRow(_('Last update check'), upd.last_check));
+		}
 
 		if (data.rollback && data.rollback.active) {
 			const rb = data.rollback;

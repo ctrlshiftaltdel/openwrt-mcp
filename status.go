@@ -36,11 +36,46 @@ type statusReport struct {
 	ApprovedWaiting  int             `json:"approved_waiting"`
 	Rollback         *rollbackReport `json:"rollback,omitempty"`
 	Resources        *resourceReport `json:"resources,omitempty"`
+	Update           *updateReport   `json:"update,omitempty"`
 	Clients          []clientReport  `json:"clients"`
 	Policies         []policyReport  `json:"policies"`
 	Audit            []auditRow      `json:"audit"`
 	Denied           []auditRow      `json:"denied,omitempty"`
 	Counts           map[string]int  `json:"counts"`
+}
+
+type updateReport struct {
+	AutoUpdate      bool   `json:"auto_update"`
+	Interval        string `json:"interval"`
+	Repo            string `json:"repo"`
+	InstallMethod   string `json:"install_method,omitempty"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available"`
+	ReleaseURL      string `json:"release_url,omitempty"`
+	LastCheck       string `json:"last_check,omitempty"`
+	LastUpdate      string `json:"last_update,omitempty"`
+	LastStatus      string `json:"last_status,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+}
+
+func buildUpdateReport(cfg *Config, statePath string) *updateReport {
+	st := loadUpdateState(statePath)
+	rep := &updateReport{
+		AutoUpdate:    cfg.AutoUpdate,
+		Interval:      formatUpdateInterval(cfg.UpdateInterval),
+		Repo:          cfg.UpdateRepo,
+		InstallMethod: st.InstallMethod,
+		LatestVersion: st.LatestVersion,
+		ReleaseURL:    st.ReleaseURL,
+		LastCheck:     st.LastCheck,
+		LastUpdate:    st.LastUpdate,
+		LastStatus:    st.LastStatus,
+		LastError:     st.LastError,
+	}
+	if rep.LatestVersion != "" {
+		rep.UpdateAvailable = compareSemver(rep.LatestVersion, version) > 0
+	}
+	return rep
 }
 
 // rollbackReport exposes countdown metadata to LuCI without ever exposing the confirm token.
@@ -133,6 +168,9 @@ func reportStatus(configPath, statePath string, auditLines int, asJSON, compact 
 
 	// Resource usage (daemon RSS/CPU + system memory/load).
 	rep.Resources = collectResourceReport()
+
+	// Auto-update settings and last check state.
+	rep.Update = buildUpdateReport(cfg, statePath)
 
 	mfaEnrolled := map[string]bool{}
 	if ms, err := LoadMFA(filepath.Join(statePath, "mfa")); err == nil {
@@ -231,6 +269,9 @@ func reportStatus(configPath, statePath string, auditLines int, asJSON, compact 
 		}
 		if rep.Rollback != nil {
 			rep.Rollback.LastError = ""
+		}
+		if rep.Update != nil {
+			rep.Update.LastError = ""
 		}
 	} else {
 		enc.SetIndent("", "  ")
@@ -428,6 +469,17 @@ func writeStatusText(w io.Writer, r statusReport) error {
 	fmt.Fprintf(w, "openwrt-mcp %s -- %s on %s (autostart: %s)\n", r.Version, state, r.Listen, boot)
 	fmt.Fprintf(w, "%d paired client(s), %d policy/policies, %d pending approval(s)\n",
 		len(r.Clients), len(r.Policies), r.PendingApprovals)
+	if r.Update != nil {
+		upd := "disabled"
+		if r.Update.AutoUpdate {
+			upd = fmt.Sprintf("enabled (every %s)", r.Update.Interval)
+		}
+		extra := ""
+		if r.Update.UpdateAvailable && r.Update.LatestVersion != "" {
+			extra = fmt.Sprintf(", update available: %s", r.Update.LatestVersion)
+		}
+		fmt.Fprintf(w, "auto-update: %s%s\n", upd, extra)
+	}
 	if r.Rollback != nil && r.Rollback.Active {
 		fmt.Fprintf(w, "ROLLBACK ARMED: %s (%ds remaining, deadline %s)\n",
 			strings.Join(r.Rollback.Configs, ", "), r.Rollback.RemainingSec, r.Rollback.Deadline)
