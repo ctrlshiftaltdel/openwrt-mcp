@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net"
@@ -86,6 +88,11 @@ func withFastProbeFloor(t *testing.T) {
 	})
 }
 
+func md5HexString(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 func newProbeTestServer(t *testing.T, prober Prober, cfgExtra string) (*Server, string, string) {
 	t.Helper()
 	stateDir := t.TempDir()
@@ -94,11 +101,17 @@ func newProbeTestServer(t *testing.T, prober Prober, cfgExtra string) (*Server, 
 	writeFile(t, cfgFile, "config server\n\toption audit '"+filepath.Join(stateDir, "audit.jsonl")+"'\n"+cfgExtra)
 	writeFile(t, filepath.Join(cfgDir, "network"), "original-network\n")
 	writeFile(t, filepath.Join(cfgDir, "system"), "original-system\n")
+	md5File := filepath.Join(stateDir, "config.md5")
+	writeFile(t, md5File,
+		md5HexString("original-network\n")+"  /var/run/config.check/network\n"+
+			md5HexString("original-system\n")+"  /var/run/config.check/system\n")
+	t.Setenv("OPENWRT_MCP_TEST_MD5FILE", md5File)
 	s, err := NewServer(cfgFile, stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.uciConfigDir = cfgDir
+	s.configMD5Path = md5File
 	s.prober = prober
 	return s, stateDir, cfgDir
 }
@@ -523,6 +536,8 @@ echo '{}'
 	}); err != nil {
 		t.Fatalf("subsequent uciApply should succeed after canceled reload restore: %v", err)
 	}
+	// Simulate reload_config updating config.md5 for the second apply.
+	writeFile(t, s.configMD5Path, md5HexString(readFile(t, filepath.Join(cfgDir, "network")))+"  /var/run/config.check/network\n")
 	s.mu.RLock()
 	var nextTok string
 	for k := range s.pending {
@@ -634,6 +649,11 @@ echo '{}'
 }
 
 func TestUCIDelayedReloadWaitUntilEffectiveBrokenAndHealthy(t *testing.T) {
+	const (
+		rawOldUCI  = "config interface 'wan'\n\toption proto 'static'\n"
+		showOldUCI = "network.wan=interface\nnetwork.wan.proto='static'\n"
+		showNewUCI = "network.wan=interface\nnetwork.wan.proto='dhcp'\n"
+	)
 	for _, tc := range []struct {
 		name       string
 		breakAfter bool
@@ -658,13 +678,14 @@ func TestUCIDelayedReloadWaitUntilEffectiveBrokenAndHealthy(t *testing.T) {
 				},
 			}
 			s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+			// Use real UCI syntax in /etc/config/network while `uci show network` emits
+			// canonical key=value lines (matching OpenWrt's /sbin/reload_config input)
+			// plus stderr noise that must NOT affect the MD5 digest.
+			writeFile(t, filepath.Join(cfgDir, "network"), rawOldUCI)
 			md5File := filepath.Join(t.TempDir(), "config.md5")
-			oldSum, err := fileMD5Hex(filepath.Join(cfgDir, "network"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			writeFile(t, md5File, oldSum+"  "+filepath.Join(cfgDir, "network")+"\n")
+			writeFile(t, md5File, md5HexString(showOldUCI)+"  /var/run/config.check/network\n")
 			s.configMD5Path = md5File
+			t.Setenv("OPENWRT_MCP_TEST_MD5FILE", "")
 
 			s.mu.Lock()
 			s.config.RollbackProbe.Grace = 60 * time.Millisecond
@@ -675,22 +696,58 @@ func TestUCIDelayedReloadWaitUntilEffectiveBrokenAndHealthy(t *testing.T) {
 			logFile := filepath.Join(t.TempDir(), "ops.log")
 			installFakeUCIBin(t, cfgDir, logFile, "", "", false)
 
-			// Stub ubus records when reload_config was invoked so we time from that event.
+			// Override uci & ubus: uci show emits canonical OpenWrt format (different from
+			// raw /etc/config/network) + stderr warning; ubus does NOT auto-update config.md5.
 			reloadMarker := filepath.Join(t.TempDir(), "reload_called")
 			binDir := t.TempDir()
+			uciScript := `#!/bin/sh
+set -eu
+CFGDIR="` + cfgDir + `"
+cmd="$1"; shift
+case "$cmd" in
+  changes)
+    for f in "$CFGDIR"/.staged_*; do [ -f "$f" ] && cat "$f"; done
+    exit 0
+    ;;
+  set)
+    key="${1%%=*}"; cfg="${key%%.*}"
+    echo "$1" >> "$CFGDIR/.staged_$cfg"
+    ;;
+  revert)
+    rm -f "$CFGDIR/.staged_$1"
+    ;;
+  commit)
+    if [ -f "$CFGDIR/.staged_$1" ]; then
+      cat "$CFGDIR/.staged_$1" >> "$CFGDIR/$1"
+      rm -f "$CFGDIR/.staged_$1"
+    fi
+    ;;
+  show)
+    echo "uci: benign stderr warning" >&2
+    if grep -q "proto=dhcp" "$CFGDIR/$1" 2>/dev/null; then
+      printf "network.wan=interface\nnetwork.wan.proto='dhcp'\n"
+    else
+      printf "network.wan=interface\nnetwork.wan.proto='static'\n"
+    fi
+    ;;
+esac
+`
 			ubusScript := `#!/bin/sh
 if [ "$1" = "call" ] && [ "$2" = "uci" ] && [ "$3" = "reload_config" ]; then
   touch "` + reloadMarker + `"
 fi
 echo '{}'
 `
+			if err := os.WriteFile(filepath.Join(binDir, "uci"), []byte(uciScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(binDir, "ubus"), []byte(ubusScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-			_, _, err = s.uciApply(context.Background(), "ops", "appr-late-"+tc.name, uciApplyIn{
-				Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "newval"}},
+			_, _, err := s.uciApply(context.Background(), "ops", "appr-late-"+tc.name, uciApplyIn{
+				Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
 				Timeout: 60,
 			})
 			if err != nil {
@@ -714,15 +771,11 @@ echo '{}'
 				t.Fatalf("old network allowed premature confirm before reload took effect: err=%v", err)
 			}
 
-			// Now simulate /sbin/reload_config finishing and the new config taking effect.
-			newSum, err := fileMD5Hex(filepath.Join(cfgDir, "network"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			// Now simulate /sbin/reload_config writing MD5 of `uci show network` output.
 			mu.Lock()
 			effective = true
 			mu.Unlock()
-			writeFile(t, md5File, newSum+"  "+filepath.Join(cfgDir, "network")+"\n")
+			writeFile(t, md5File, md5HexString(showNewUCI)+"  /var/run/config.check/network\n")
 
 			if tc.breakAfter {
 				waitForCondition(t, 2*time.Second, func() bool {
@@ -730,7 +783,7 @@ echo '{}'
 					defer s.mu.RUnlock()
 					return len(s.pending) == 0
 				})
-				if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+				if got := readFile(t, filepath.Join(cfgDir, "network")); got != rawOldUCI {
 					t.Fatalf("expected rollback after delayed outage, got: %q", got)
 				}
 			} else {
@@ -746,6 +799,350 @@ echo '{}'
 			}
 		})
 	}
+}
+
+func TestUCIReloadStateFailClosedOnMissingAppearingAndPartial(t *testing.T) {
+	t.Run("missing_baseline_refuses_before_mutating", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.configMD5Path = filepath.Join(t.TempDir(), "missing-config.md5")
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		_, _, err := s.uciApply(context.Background(), "ops", "appr-no-md5", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "broken"}},
+			Timeout: 60,
+		})
+		if err == nil || !strings.Contains(err.Error(), "baseline state is missing") {
+			t.Fatalf("expected refusal on missing config.md5, got: %v", err)
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("network must not be mutated when config.md5 baseline is missing: %q", got)
+		}
+	})
+
+	t.Run("missing_then_appears_never_reports_applied", func(t *testing.T) {
+		withFastProbeFloor(t)
+		cfgDir := t.TempDir()
+		writeFile(t, filepath.Join(cfgDir, "network"), "network.wan.proto='dhcp'\n")
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		md5File := filepath.Join(t.TempDir(), "config.md5")
+		rs := captureReloadState(context.Background(), md5File, []string{"network"})
+		if rs.UnverifiableReason == "" {
+			t.Fatal("expected UnverifiableReason when config.md5 is missing at capture time")
+		}
+		if ok, _ := rs.Applied(time.Now()); ok {
+			t.Fatal("Applied must fail closed when config.md5 is missing")
+		}
+
+		// Even if config.md5 later appears with matching MD5 (simulating first-ever
+		// reload_config run, which does NOT emit procd config.change events), Applied
+		// must STILL return false.
+		writeFile(t, md5File, md5HexString("network.wan.proto='dhcp'\n")+"  /var/run/config.check/network\n")
+		if ok, _ := rs.Applied(time.Now().Add(time.Minute)); ok {
+			t.Fatal("Applied must remain false when config.md5 appeared only after capture")
+		}
+	})
+
+	t.Run("partial_multi_config_read_failure_blocks_confirm_and_rolls_back", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		writeFile(t, filepath.Join(cfgDir, "firewall"), "original-firewall\n")
+		md5File := filepath.Join(t.TempDir(), "config.md5")
+		writeFile(t, md5File,
+			md5HexString("original-network\n")+"  /var/run/config.check/network\n"+
+				md5HexString("original-firewall\n")+"  /var/run/config.check/firewall\n")
+		s.configMD5Path = md5File
+		t.Setenv("OPENWRT_MCP_TEST_MD5FILE", "")
+
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 30 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 20 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		// Stub uci where `uci show firewall` fails while `uci show network` succeeds.
+		binDir := t.TempDir()
+		uciScript := `#!/bin/sh
+set -eu
+CFGDIR="` + cfgDir + `"
+cmd="$1"; shift
+case "$cmd" in
+  changes)
+    for f in "$CFGDIR"/.staged_*; do [ -f "$f" ] && cat "$f"; done
+    exit 0
+    ;;
+  set)
+    key="${1%%=*}"; cfg="${key%%.*}"
+    echo "$1" >> "$CFGDIR/.staged_$cfg"
+    ;;
+  revert)
+    rm -f "$CFGDIR/.staged_$1"
+    ;;
+  commit)
+    if [ -f "$CFGDIR/.staged_$1" ]; then
+      cat "$CFGDIR/.staged_$1" >> "$CFGDIR/$1"
+      rm -f "$CFGDIR/.staged_$1"
+    fi
+    ;;
+  show)
+    if [ "$1" = "firewall" ]; then
+      echo "uci: parse error" >&2
+      exit 1
+    fi
+    cat "$CFGDIR/$1"
+    ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(binDir, "uci"), []byte(uciScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		_, _, err := s.uciApply(context.Background(), "ops", "appr-partial", uciApplyIn{
+			Changes: []UCIChange{
+				{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"},
+				{Config: "firewall", Section: "wan", Option: "input", Value: "REJECT"},
+			},
+			Timeout: 1,
+		})
+		if err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok string
+		for k := range s.pending {
+			tok = k
+		}
+		s.mu.RUnlock()
+
+		// Even if network matches in config.md5 and grace elapses, partial failure on
+		// firewall MUST keep uci_confirm blocked until rollback restores both configs.
+		writeFile(t, md5File, md5HexString(readFile(t, filepath.Join(cfgDir, "network")))+"  /var/run/config.check/network\n")
+		time.Sleep(150 * time.Millisecond)
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "still in progress") {
+			t.Fatalf("partial reload verification failure must block confirm, got: %v", err)
+		}
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("network not rolled back: %q", got)
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "firewall")); got != "original-firewall\n" {
+			t.Fatalf("firewall not rolled back: %q", got)
+		}
+	})
+}
+
+func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
+	// Direct boundary checks on remainingProbeRetries with production 5s reserve.
+	if got := remainingProbeRetries(5500*time.Millisecond, 2*time.Second, 1*time.Second, 3); got != 0 {
+		t.Fatalf("expected 0 retries when remaining < probe+reserve, got %d", got)
+	}
+	if got := remainingProbeRetries(6*time.Second, 2*time.Second, 1*time.Second, 3); got != 1 {
+		t.Fatalf("expected 1 retry for exact 6s remaining, got %d", got)
+	}
+	if got := remainingProbeRetries(9*time.Second, 2*time.Second, 1*time.Second, 3); got != 2 {
+		t.Fatalf("expected 2 retries for 9s remaining (budget 4s == 2*1s+2s), got %d", got)
+	}
+
+	t.Run("immediate_match_runs_settle_in_parallel_and_preserves_confirm_buffer", func(t *testing.T) {
+		origGrace, origReserve, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval
+		minEffectiveProbeGrace = 0
+		probeConfirmReserve = 1000 * time.Millisecond
+		reloadSettleDelay = 300 * time.Millisecond
+		reloadPollInterval = 10 * time.Millisecond
+		t.Cleanup(func() {
+			minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSettle, origPoll
+		})
+
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 500 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 50 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-imm", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 2, // 2000ms >= 500ms grace + 100ms probe + 1000ms confirm reserve
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok string
+		var deadline time.Time
+		for k, p := range s.pending {
+			tok = k
+			deadline = p.Deadline
+		}
+		s.mu.RUnlock()
+		armedAt := deadline.Add(-2 * time.Second)
+		t.Cleanup(func() {
+			s.mu.Lock()
+			if p, ok := s.pending[tok]; ok {
+				if p.timer != nil {
+					p.timer.Stop()
+				}
+				if p.probeCancel != nil {
+					p.probeCancel()
+				}
+				delete(s.pending, tok)
+			}
+			s.mu.Unlock()
+		})
+
+		waitForCondition(t, 1500*time.Millisecond, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+		elapsed := time.Since(armedAt)
+		remaining := time.Until(deadline)
+		// Parallel settle (300ms) finishes inside grace (500ms), so pass occurs near
+		// 500ms after armedAt (well before sequential 500+300=800ms) and preserves >= 1000ms reserve.
+		if elapsed > 720*time.Millisecond {
+			t.Fatalf("settle appears serialized after grace: passed in %s after armedAt (expected ~500ms)", elapsed)
+		}
+		if remaining < probeConfirmReserve {
+			t.Fatalf("confirm buffer eroded: remaining %s < reserve %s", remaining, probeConfirmReserve)
+		}
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err != nil {
+			t.Fatalf("uciConfirm: %v", err)
+		}
+	})
+
+	t.Run("delayed_match_insufficient_budget_preserves_rollback", func(t *testing.T) {
+		origGrace, origReserve, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval
+		minEffectiveProbeGrace = 0
+		probeConfirmReserve = 600 * time.Millisecond
+		reloadSettleDelay = 150 * time.Millisecond
+		reloadPollInterval = 10 * time.Millisecond
+		t.Cleanup(func() {
+			minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSettle, origPoll
+		})
+
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		md5File := s.configMD5Path
+		t.Setenv("OPENWRT_MCP_TEST_MD5FILE", "") // do not auto-update on reload
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 150 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 50 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-late-budget", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 1, // 1000ms >= 150ms grace + 100ms probe + 600ms reserve
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+
+		// Update config.md5 late at 400ms -> settle finishes at ~550ms -> remaining ~450ms
+		// < 100ms probe + 600ms confirm reserve => 0 retries allowed, rollback preserved.
+		time.Sleep(400 * time.Millisecond)
+		writeFile(t, md5File, md5HexString(readFile(t, filepath.Join(cfgDir, "network")))+"  /var/run/config.check/network\n")
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if prober.Calls() != 1 {
+			t.Fatalf("expected only baseline probe when post-reload budget is exhausted, got %d calls", prober.Calls())
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("expected automatic rollback when reload exceeded budget, got: %q", got)
+		}
+	})
+
+	t.Run("delayed_match_shrinks_retries_to_fit_remaining_budget", func(t *testing.T) {
+		origGrace, origReserve, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval
+		minEffectiveProbeGrace = 0
+		probeConfirmReserve = 1000 * time.Millisecond
+		reloadSettleDelay = 100 * time.Millisecond
+		reloadPollInterval = 10 * time.Millisecond
+		t.Cleanup(func() {
+			minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSettle, origPoll
+		})
+
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}, // baseline
+				{OK: false, Err: "timeout"},                                    // post-reload fails
+			},
+		}
+		s, stateDir, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		md5File := s.configMD5Path
+		t.Setenv("OPENWRT_MCP_TEST_MD5FILE", "")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 100 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 250 * time.Millisecond
+		s.config.RollbackProbe.Retries = 3 // initially fits 100 + 3*100 + 2*250 = 900ms <= 1000ms
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-shrink", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "broken"}},
+			Timeout: 2, // 2000ms
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+
+		// Update config.md5 late at 600ms -> settle finishes at ~700ms -> remaining ~1300ms
+		// -> budget ~300ms -> shrinks retries from 3 to 1 (2 retries would need 450ms).
+		time.Sleep(600 * time.Millisecond)
+		writeFile(t, md5File, md5HexString(readFile(t, filepath.Join(cfgDir, "network")))+"  /var/run/config.check/network\n")
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if prober.Calls() != 2 {
+			t.Fatalf("expected 1 baseline + 1 shrunk post-reload probe (2 total), got %d", prober.Calls())
+		}
+		if auditRaw, err := os.ReadFile(filepath.Join(stateDir, "audit.jsonl")); err != nil || !strings.Contains(string(auditRaw), "connectivity_lost") {
+			t.Fatalf("expected connectivity_lost early rollback in audit log, got: %s (err=%v)", string(auditRaw), err)
+		}
+	})
 }
 
 func TestUCIConcurrentExternalStagingDuringBaselineProbeAbortsCleanly(t *testing.T) {

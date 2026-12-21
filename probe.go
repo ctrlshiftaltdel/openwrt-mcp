@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -362,16 +363,16 @@ func probeSingleTarget(ctx context.Context, target string, timeout time.Duration
 }
 
 // planProbeSchedule computes the watchdog schedule from cfg and rollbackTimeout,
-// accounting for grace, per-attempt probe timeout, inter-attempt interval, and a
-// confirmation reserve:
+// accounting for grace (run in parallel with reload settle), per-attempt probe
+// timeout, inter-attempt interval, and a confirmation reserve:
 //
-//	worstCase(r) = grace + r*probeTimeout + (r-1)*interval
+//	worstCase(r) = effectiveGrace + r*probeTimeout + (r-1)*interval
 //	required     = worstCase(r) + probeConfirmReserve <= rollbackTimeout
 //
-// It never compresses grace below minEffectiveProbeGrace (3s in production, above
-// OpenWrt rpcd's 2s async reload delay). If rollbackTimeout cannot fit even a single
-// probe plus confirmation reserve, it returns an error so uci_apply rejects the
-// request before mutating any UCI state.
+// It never compresses grace below minEffectiveProbeGrace (5s in production, above
+// OpenWrt rpcd's 2s + procd's 1s trigger delay) or reloadSettleDelay. If
+// rollbackTimeout cannot fit even a single probe plus confirmation reserve, it
+// returns an error so uci_apply rejects the request before mutating any UCI state.
 func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, interval, probeTimeout time.Duration, retries int, err error) {
 	grace = cfg.Grace
 	if grace < minEffectiveProbeGrace {
@@ -390,11 +391,15 @@ func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, i
 		retries = minRollbackProbeRetries
 	}
 
-	minRequired := grace + probeTimeout + probeConfirmReserve
+	effectiveGrace := grace
+	if effectiveGrace < reloadSettleDelay {
+		effectiveGrace = reloadSettleDelay
+	}
+	minRequired := effectiveGrace + probeTimeout + probeConfirmReserve
 	if rollbackTimeout < minRequired {
 		return 0, 0, 0, 0, fmt.Errorf(
 			"timeout %s is too short for WAN connectivity guard (need at least %s: grace %s + probe %s + confirm buffer %s)",
-			rollbackTimeout, minRequired, grace, probeTimeout, probeConfirmReserve,
+			rollbackTimeout, minRequired, effectiveGrace, probeTimeout, probeConfirmReserve,
 		)
 	}
 
@@ -402,7 +407,7 @@ func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, i
 	// inside rollbackTimeout - probeConfirmReserve.
 	budget := rollbackTimeout - probeConfirmReserve
 	for retries > 1 {
-		worstCase := grace + time.Duration(retries)*probeTimeout + time.Duration(retries-1)*interval
+		worstCase := effectiveGrace + time.Duration(retries)*probeTimeout + time.Duration(retries-1)*interval
 		if worstCase <= budget {
 			break
 		}
@@ -411,18 +416,60 @@ func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, i
 	return grace, interval, probeTimeout, retries, nil
 }
 
-// ReloadState captures the post-commit checksums of modified UCI config files so the
-// watchdog can verify that OpenWrt's asynchronous /sbin/reload_config has actually
-// processed the new files (and waited out procd's trigger delay) before accepting
-// any connectivity probe as proof that the new network config works.
-type ReloadState struct {
-	MD5FilePath  string
-	TrackMD5File bool
-	ExpectedMD5s map[string]string
-	md5MatchedAt time.Time
+// remainingProbeRetries computes how many probe attempts fit within remaining
+// time before the rollback deadline while preserving probeConfirmReserve.
+// Returns 0 when remaining time cannot safely fit even one probe plus the
+// confirmation buffer.
+func remainingProbeRetries(remaining, interval, probeTimeout time.Duration, maxRetries int) int {
+	if maxRetries < 1 || probeTimeout <= 0 {
+		return 0
+	}
+	if interval <= 0 {
+		interval = defaultRollbackProbeInterval
+	}
+	budget := remaining - probeConfirmReserve
+	if budget < probeTimeout {
+		return 0
+	}
+	for r := maxRetries; r >= 1; r-- {
+		worstCase := time.Duration(r)*probeTimeout + time.Duration(r-1)*interval
+		if worstCase <= budget {
+			return r
+		}
+	}
+	return 0
 }
 
-func captureReloadState(cfgDir, md5FilePath string, configs []string) *ReloadState {
+// ReloadState captures the post-commit `uci show` checksums of modified UCI
+// configs (matching OpenWrt's /sbin/reload_config) so the watchdog can verify
+// that OpenWrt's asynchronous reload_config has actually processed the new
+// configs and waited out procd's trigger settle period before accepting any
+// connectivity probe as proof that the new network config works.
+type ReloadState struct {
+	MD5FilePath        string
+	ExpectedMD5s       map[string]string
+	UnverifiableReason string
+	md5MatchedAt       time.Time
+}
+
+// verifyReloadBaseline checks that OpenWrt's /var/run/config.md5 exists, is
+// readable, and contains at least one entry. OpenWrt's /sbin/reload_config only
+// emits procd config.change events when a prior config.md5 file already exists.
+func verifyReloadBaseline(md5FilePath string) error {
+	if md5FilePath == "" {
+		md5FilePath = defaultConfigMD5Path
+	}
+	entries, err := readConfigMD5File(md5FilePath)
+	if err != nil {
+		return fmt.Errorf("reload_config baseline state is missing or unreadable")
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("reload_config baseline state is empty")
+	}
+	return nil
+}
+
+func captureReloadState(ctx context.Context, md5FilePath string, configs []string) *ReloadState {
 	if md5FilePath == "" {
 		md5FilePath = defaultConfigMD5Path
 	}
@@ -430,22 +477,38 @@ func captureReloadState(cfgDir, md5FilePath string, configs []string) *ReloadSta
 		MD5FilePath:  md5FilePath,
 		ExpectedMD5s: make(map[string]string, len(configs)),
 	}
-	if _, err := os.Stat(md5FilePath); err == nil {
-		rs.TrackMD5File = true
+	if err := verifyReloadBaseline(md5FilePath); err != nil {
+		rs.UnverifiableReason = err.Error()
+		return rs
+	}
+	if len(configs) == 0 {
+		rs.UnverifiableReason = "no UCI configs specified for reload verification"
+		return rs
 	}
 	for _, name := range configs {
-		if sum, err := fileMD5Hex(filepath.Join(cfgDir, name)); err == nil {
-			rs.ExpectedMD5s[name] = sum
+		sum, err := uciShowMD5Hex(ctx, name)
+		if err != nil {
+			rs.UnverifiableReason = fmt.Sprintf("unable to verify reload checksum for %s", name)
+			return rs
 		}
+		rs.ExpectedMD5s[name] = sum
 	}
 	return rs
 }
 
 // Applied reports whether the committed configs have been picked up by reload_config
-// and the post-trigger settle period has elapsed.
+// and the post-trigger settle period has elapsed. Missing, unreadable, or partially
+// verifiable state fails closed (returns false) so uci_confirm stays blocked and
+// rollback protection remains active.
 func (rs *ReloadState) Applied(now time.Time) (bool, string) {
-	if rs == nil || !rs.TrackMD5File || len(rs.ExpectedMD5s) == 0 {
-		return true, ""
+	if rs == nil {
+		return false, "reload_config state unavailable"
+	}
+	if rs.UnverifiableReason != "" {
+		return false, rs.UnverifiableReason
+	}
+	if len(rs.ExpectedMD5s) == 0 {
+		return false, "reload_config checksums unavailable"
 	}
 	if rs.md5MatchedAt.IsZero() {
 		current, err := readConfigMD5File(rs.MD5FilePath)
@@ -465,20 +528,31 @@ func (rs *ReloadState) Applied(now time.Time) (bool, string) {
 	return true, ""
 }
 
-func fileMD5Hex(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
+// uciShowMD5Hex computes the MD5 digest of `uci show <configName>` stdout,
+// matching OpenWrt's /sbin/reload_config (/var/run/config.check/<name>).
+// Stdout is streamed directly into the hash with stderr discarded so output is
+// never truncated, stderr never contaminates the digest, and plaintext config
+// values are never buffered or logged.
+func uciShowMD5Hex(ctx context.Context, configName string) (string, error) {
+	if configName == "" || strings.ContainsAny(configName, "/.\x00 \t\r\n") {
+		return "", fmt.Errorf("invalid UCI config name")
 	}
-	defer f.Close()
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, "uci", "show", configName)
 	h := md5.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	cmd.Stdout = h
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		if cmdCtx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("uci show %s timed out", configName)
+		}
+		return "", fmt.Errorf("uci show %s failed", configName)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// readConfigMD5File parses OpenWrt's /var/run/config.md5 (`<md5>  /etc/config/<name>`)
+// readConfigMD5File parses OpenWrt's /var/run/config.md5 (`<md5>  /var/run/config.check/<name>`)
 // and maps each config basename to its hex digest.
 func readConfigMD5File(path string) (map[string]string, error) {
 	f, err := os.Open(path)

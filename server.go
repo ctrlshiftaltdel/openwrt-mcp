@@ -508,6 +508,9 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 		// via MCP is never deadlocked.
 		base := s.activeProber().Check(ctx, probeCfg.Targets, probeTimeout)
 		if base.OK {
+			if err := verifyReloadBaseline(s.configMD5Path); err != nil {
+				return "", "", fmt.Errorf("refusing WAN-guarded apply: %w (run reload_config first to initialize /var/run/config.md5, or disable rollback_probe)", err)
+			}
 			probeStatus = probeStatusChecking
 			probeDetail = fmt.Sprintf("baseline ok via %s (%dms); verifying after reload", safeProbeTargetLabel(base.Target), base.Latency.Milliseconds())
 			armProbeWatchdog = true
@@ -606,11 +609,12 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 		}
 	}
 
-	// Capture post-commit config checksums BEFORE calling reload_config so the watchdog
-	// can confirm OpenWrt's async /sbin/reload_config actually processed our new files.
+	// Capture post-commit `uci show` checksums BEFORE calling reload_config so the
+	// watchdog can confirm OpenWrt's async /sbin/reload_config actually processed
+	// our new configs.
 	var reloadState *ReloadState
 	if armProbeWatchdog {
-		reloadState = captureReloadState(cfgDir, s.configMD5Path, names)
+		reloadState = captureReloadState(ctx, s.configMD5Path, names)
 	}
 
 	reloadOut, reloadErr := run(ctx, defaultCmdTimeout, "ubus", "call", "uci", "reload_config", "{}")
@@ -646,8 +650,10 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	if armProbeWatchdog {
 		watchCtx, watchCancel = context.WithCancel(context.Background())
 	}
+	armedAt := time.Now()
+	deadline := armedAt.Add(timeout)
 	s.mu.Lock()
-	p.Deadline = time.Now().Add(timeout)
+	p.Deadline = deadline
 	p.timer = time.AfterFunc(timeout, func() { s.rollback(token, "timeout") })
 	p.probeCancel = watchCancel
 	s.mu.Unlock()
@@ -655,7 +661,7 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 
 	probeNotice := ""
 	if armProbeWatchdog {
-		go s.runProbeWatchdog(watchCtx, token, probeCfg.Targets, reloadState, probeGrace, probeInterval, probeTimeout, probeRetries)
+		go s.runProbeWatchdog(watchCtx, token, probeCfg.Targets, reloadState, armedAt, deadline, probeGrace, probeInterval, probeTimeout, probeRetries)
 		probeNotice = fmt.Sprintf(
 			"WAN GUARD ACTIVE: checking %s after %s grace (%d attempt(s), %s timeout, %s interval).\n"+
 				"uci_confirm will be accepted once connectivity passes, or rollback triggers automatically on outage.\n\n",
@@ -684,21 +690,24 @@ func (s *Server) activeProber() Prober {
 	return defaultProber{}
 }
 
-func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []string, reloadState *ReloadState, grace, interval, probeTimeout time.Duration, retries int) {
-	graceDeadline := time.Now().Add(grace)
-	if grace > 0 {
-		t := time.NewTimer(grace)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
+func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []string, reloadState *ReloadState, armedAt, deadline time.Time, grace, interval, probeTimeout time.Duration, retries int) {
+	// Observe reload_config state immediately from armedAt so grace and the
+	// post-reload settle period run in parallel rather than sequentially.
+	graceDeadline := armedAt.Add(grace)
+	if reloadState == nil || reloadState.UnverifiableReason != "" {
+		reason := "reload_config state unavailable"
+		if reloadState != nil {
+			reason = reloadState.UnverifiableReason
 		}
+		s.mu.Lock()
+		if p, ok := s.pending[token]; ok {
+			p.ProbeDetail = reason
+		}
+		s.mu.Unlock()
+		<-ctx.Done()
+		return
 	}
 
-	// Wait until OpenWrt's async reload_config has actually processed the committed
-	// configs and services have settled before probing, so the old network can never
-	// pass verification for a broken new config.
 	pollStep := reloadPollInterval
 	if pollStep <= 0 {
 		pollStep = 200 * time.Millisecond
@@ -712,6 +721,9 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 		if applied && !now.Before(graceDeadline) {
 			break
 		}
+		if detail == "" && now.Before(graceDeadline) {
+			detail = "waiting for post-reload grace period"
+		}
 		if detail != "" {
 			s.mu.Lock()
 			if p, ok := s.pending[token]; ok {
@@ -719,7 +731,13 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 			}
 			s.mu.Unlock()
 		}
-		t := time.NewTimer(pollStep)
+		waitDur := pollStep
+		if applied && now.Before(graceDeadline) {
+			if rem := graceDeadline.Sub(now); rem < waitDur {
+				waitDur = rem
+			}
+		}
+		t := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -728,7 +746,22 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 		}
 	}
 
-	for attempt := 1; attempt <= retries; attempt++ {
+	// Recompute how many probe attempts fit within the remaining rollback window
+	// while preserving probeConfirmReserve. If reload took too long, keep
+	// uci_confirm blocked and let the rollback timer restore the snapshot.
+	allowedRetries := remainingProbeRetries(time.Until(deadline), interval, probeTimeout, retries)
+	if allowedRetries == 0 {
+		s.mu.Lock()
+		if p, ok := s.pending[token]; ok {
+			p.ProbeDetail = "reload finished too late for WAN probe budget; waiting for automatic rollback"
+		}
+		s.mu.Unlock()
+		log.Printf("openwrt-mcp: reload finished too late for WAN probe budget on %s; preserving rollback protection", shortToken(token))
+		<-ctx.Done()
+		return
+	}
+
+	for attempt := 1; attempt <= allowedRetries; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
@@ -759,11 +792,11 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 		}
 		s.mu.Lock()
 		if p, ok := s.pending[token]; ok {
-			p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed (all targets unreachable)", attempt, retries)
+			p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed (all targets unreachable)", attempt, allowedRetries)
 		}
 		s.mu.Unlock()
 
-		if attempt < retries {
+		if attempt < allowedRetries {
 			t := time.NewTimer(interval)
 			select {
 			case <-ctx.Done():
@@ -777,10 +810,10 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 	s.mu.Lock()
 	if p, ok := s.pending[token]; ok {
 		p.ProbeStatus = probeStatusFailed
-		p.ProbeDetail = fmt.Sprintf("%d/%d probes failed (all targets unreachable)", retries, retries)
+		p.ProbeDetail = fmt.Sprintf("%d/%d probes failed (all targets unreachable)", allowedRetries, allowedRetries)
 	}
 	s.mu.Unlock()
-	log.Printf("openwrt-mcp: WAN connectivity lost for %s after %d attempt(s); triggering early rollback", shortToken(token), retries)
+	log.Printf("openwrt-mcp: WAN connectivity lost for %s after %d attempt(s); triggering early rollback", shortToken(token), allowedRetries)
 	s.rollback(token, "connectivity_lost")
 }
 
