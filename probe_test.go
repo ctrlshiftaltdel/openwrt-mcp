@@ -72,11 +72,17 @@ func withFastProbeFloor(t *testing.T) {
 	t.Helper()
 	origGrace := minEffectiveProbeGrace
 	origReserve := probeConfirmReserve
+	origSettle := reloadSettleDelay
+	origPoll := reloadPollInterval
 	minEffectiveProbeGrace = 0
 	probeConfirmReserve = 0
+	reloadSettleDelay = 30 * time.Millisecond
+	reloadPollInterval = 10 * time.Millisecond
 	t.Cleanup(func() {
 		minEffectiveProbeGrace = origGrace
 		probeConfirmReserve = origReserve
+		reloadSettleDelay = origSettle
+		reloadPollInterval = origPoll
 	})
 }
 
@@ -199,15 +205,15 @@ func TestPlanProbeScheduleBudgetAndReloadFloor(t *testing.T) {
 		t.Fatalf("expected 90s window to fit 3 retries with 15s grace, got grace=%s retries=%d err=%v", grace90, retries90, err)
 	}
 
-	// Even if cfg.Grace is 0, production floor keeps grace >= 3s (> rpcd 2s reload delay).
+	// Even if cfg.Grace is 0, production floor keeps grace >= 5s (> rpcd 2s + procd 1s trigger delay).
 	zeroGrace := cfg
 	zeroGrace.Grace = 0
-	if _, _, _, _, err := planProbeSchedule(zeroGrace, 5*time.Second); err == nil {
-		t.Fatal("expected 5s window to be rejected under 3s reload grace floor")
+	if _, _, _, _, err := planProbeSchedule(zeroGrace, 10*time.Second); err == nil {
+		t.Fatal("expected 10s window to be rejected under 5s reload grace floor")
 	}
 	g, _, _, _, err := planProbeSchedule(zeroGrace, 20*time.Second)
-	if err != nil || g < 3*time.Second {
-		t.Fatalf("expected grace >= 3s floor, got grace=%s err=%v", g, err)
+	if err != nil || g < 5*time.Second {
+		t.Fatalf("expected grace >= 5s floor, got grace=%s err=%v", g, err)
 	}
 }
 
@@ -421,60 +427,324 @@ func TestUCIShortTimeoutRejectedBeforeMutatingUCI(t *testing.T) {
 	}
 }
 
-func TestUCIDelayedReloadOldNetworkCannotConfirmBeforeGrace(t *testing.T) {
+type stateProber struct {
+	fn func() ProbeResult
+}
+
+func (p stateProber) Check(_ context.Context, _ []string, _ time.Duration) ProbeResult {
+	return p.fn()
+}
+
+func TestUCIReloadCancelStillRestoresAndAllowsNextApply(t *testing.T) {
 	withFastProbeFloor(t)
 
-	// Simulate rpcd async reload: old network stays healthy for 80ms after reload_config,
-	// then breaks once the new broken config actually takes effect.
-	// Grace is 150ms (> 80ms), so the first probe happens only AFTER the new config is live.
-	var reloadAppliedAt time.Time
-	var mu sync.Mutex
-	prober := &sequenceProber{
-		results: []ProbeResult{
-			{OK: true, Target: "baidu.com", Latency: 10 * time.Millisecond}, // baseline
-			{OK: false, Err: "timeout"},                                     // post-grace attempt 1
-			{OK: false, Err: "timeout"},                                     // post-grace attempt 2 -> rollback
-		},
-		onCall: func(call int) {
-			if call == 2 {
-				mu.Lock()
-				elapsed := time.Since(reloadAppliedAt)
-				mu.Unlock()
-				if elapsed < 100*time.Millisecond {
-					t.Errorf("first post-reload probe ran too early (%s < 100ms), would hit old network", elapsed)
-				}
-			}
-		},
-	}
-	s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
-	s.mu.Lock()
-	s.config.RollbackProbe.Grace = 150 * time.Millisecond
-	s.config.RollbackProbe.Interval = 20 * time.Millisecond
-	s.config.RollbackProbe.Retries = 2
-	s.mu.Unlock()
+	logBuf := &syncBuffer{}
+	origOut := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
 
+	prober := &sequenceProber{
+		results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+	}
+	s, stateDir, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
 	logFile := filepath.Join(t.TempDir(), "ops.log")
 	installFakeUCIBin(t, cfgDir, logFile, "", "", false)
 
-	mu.Lock()
-	reloadAppliedAt = time.Now()
-	mu.Unlock()
-
-	_, _, err := s.uciApply(context.Background(), "ops", "appr-delayed", uciApplyIn{
-		Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "broken"}},
-		Timeout: 60,
-	})
-	if err != nil {
-		t.Fatalf("uciApply: %v", err)
+	// Override ubus so the FIRST reload_config writes a marker and blocks until canceled,
+	// while subsequent reload_config calls succeed immediately.
+	marker := filepath.Join(t.TempDir(), "reload_started")
+	firstFlag := filepath.Join(t.TempDir(), "first_reload_done")
+	binDir := t.TempDir()
+	ubusScript := `#!/bin/sh
+if [ "$1" = "call" ] && [ "$2" = "uci" ] && [ "$3" = "reload_config" ]; then
+  if [ ! -f "` + firstFlag + `" ]; then
+    touch "` + firstFlag + `"
+    touch "` + marker + `"
+    sleep 5
+    exit 0
+  fi
+fi
+echo '{}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "ubus"), []byte(ubusScript), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := s.uciApply(ctx, "ops", "appr-cancel", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "broken"}},
+			Timeout: 60,
+		})
+		errCh <- err
+	}()
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	})
+	// Capture the active token before canceling so we can also assert zero token leakage.
+	s.mu.RLock()
+	var tok string
+	for k := range s.pending {
+		tok = k
+	}
+	s.mu.RUnlock()
+
+	cancel()
+	err := <-errCh
+	if err == nil || !strings.Contains(err.Error(), "reload_config failed") {
+		t.Fatalf("expected reload_config failure on cancel, got: %v", err)
+	}
+	if tok != "" {
+		if strings.Contains(err.Error(), tok) {
+			t.Fatalf("cancel error leaked token: %v", err)
+		}
+		if strings.Contains(logBuf.String(), tok) {
+			t.Fatalf("service log leaked token on cancel")
+		}
+	}
+	// Original config must be restored, pending cleared, and next apply permitted.
+	if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+		t.Fatalf("network was not restored after canceled reload: %q", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "pending.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("pending.json should be cleaned up after restore")
+	}
+	s.mu.Lock()
+	s.config.RollbackProbe.Grace = 20 * time.Millisecond
+	s.config.RollbackProbe.Interval = 20 * time.Millisecond
+	s.mu.Unlock()
+	if _, _, err := s.uciApply(context.Background(), "ops", "appr-next", uciApplyIn{
+		Changes: []UCIChange{{Config: "network", Section: "wan", Option: "mtu", Value: "1492"}},
+		Timeout: 60,
+	}); err != nil {
+		t.Fatalf("subsequent uciApply should succeed after canceled reload restore: %v", err)
+	}
+	s.mu.RLock()
+	var nextTok string
+	for k := range s.pending {
+		nextTok = k
+	}
+	s.mu.RUnlock()
 	waitForCondition(t, 2*time.Second, func() bool {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		return len(s.pending) == 0
+		p, ok := s.pending[nextTok]
+		return ok && p.ProbeStatus == probeStatusPassed
 	})
-	if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
-		t.Fatalf("expected rollback to restore network after delayed outage, got: %q", got)
+	if _, _, err := s.uciConfirm(context.Background(), "ops", nextTok); err != nil {
+		t.Fatalf("confirm subsequent uciApply: %v", err)
+	}
+}
+
+func TestUCIRestoreFailureNeverLeaksRollbackToken(t *testing.T) {
+	withFastProbeFloor(t)
+
+	logBuf := &syncBuffer{}
+	origOut := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	prober := &sequenceProber{
+		results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+	}
+	s, stateDir, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+	logFile := filepath.Join(t.TempDir(), "ops.log")
+	installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+	// Stub ubus removes snapshot files before failing reload_config so restoreSnapshot fails.
+	binDir := t.TempDir()
+	ubusScript := `#!/bin/sh
+if [ "$1" = "call" ] && [ "$2" = "uci" ] && [ "$3" = "reload_config" ]; then
+  rm -f "` + filepath.Join(stateDir, "snapshots") + `"/*.tar.gz
+  exit 1
+fi
+echo '{}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "ubus"), []byte(ubusScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, _, applyErr := s.uciApply(context.Background(), "ops", "appr-missing-snap", uciApplyIn{
+		Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "broken"}},
+		Timeout: 60,
+	})
+	if applyErr == nil {
+		t.Fatal("expected reload_config + restore failure")
+	}
+
+	// Read the actual generated token from pending.json on disk.
+	rawPending, err := os.ReadFile(filepath.Join(stateDir, "pending.json"))
+	if err != nil {
+		t.Fatalf("expected pending.json preserved on restore failure: %v", err)
+	}
+	var pendingList []*pendingApply
+	if err := json.Unmarshal(rawPending, &pendingList); err != nil || len(pendingList) != 1 {
+		t.Fatalf("unexpected pending.json: %s", string(rawPending))
+	}
+	tok := pendingList[0].Token
+	if strings.Contains(pendingList[0].Snapshot, tok) {
+		t.Fatalf("snapshot path must not embed confirm token: %s", pendingList[0].Snapshot)
+	}
+	if strings.Contains(applyErr.Error(), tok) {
+		t.Fatalf("uci_apply error leaked token: %v", applyErr)
+	}
+	if _, _, confirmErr := s.uciConfirm(context.Background(), "ops", tok); confirmErr == nil || strings.Contains(confirmErr.Error(), tok) {
+		t.Fatalf("uci_confirm error missing or leaked token: %v", confirmErr)
+	}
+	rbJSON, _ := json.Marshal(readRollbackReport(stateDir, time.Now()))
+	if strings.Contains(string(rbJSON), tok) {
+		t.Fatalf("status --json rollback object leaked token: %s", string(rbJSON))
+	}
+	if strings.Contains(logBuf.String(), tok) {
+		t.Fatalf("service log leaked token:\n%s", logBuf.String())
+	}
+	if auditRaw, err := os.ReadFile(filepath.Join(stateDir, "audit.jsonl")); err == nil && strings.Contains(string(auditRaw), tok) {
+		t.Fatalf("audit log leaked token:\n%s", string(auditRaw))
+	}
+
+	// Also verify legacy snapshot filename containing the token is scrubbed during startup recovery.
+	legacyState := t.TempDir()
+	const legacyTok = "LEGACY_SECRET_ROLLBACK_TOKEN_XYZ123"
+	legacySnap := filepath.Join(legacyState, "snapshots", "openwrt-mcp-rollback-"+legacyTok+".tar.gz")
+	_ = os.MkdirAll(filepath.Dir(legacySnap), 0o700)
+	writeFile(t, legacySnap, "corrupt-tar-bytes")
+	writeFile(t, filepath.Join(legacyState, "pending.json"), `[{"token":"`+legacyTok+`","snapshot":"`+legacySnap+`","deadline":"2099-01-01T00:00:00Z","configs":["network"]}]`)
+	s2 := &Server{
+		statePath:    legacyState,
+		uciConfigDir: filepath.Join(legacyState, "missing-cfg-dir"),
+		audit:        NewAuditor(filepath.Join(legacyState, "audit.jsonl"), 1),
+		pending:      map[string]*pendingApply{},
+	}
+	s2.recoverPending()
+	rbLegacy, _ := json.Marshal(readRollbackReport(legacyState, time.Now()))
+	if strings.Contains(string(rbLegacy), legacyTok) {
+		t.Fatalf("legacy startup recovery status leaked token: %s", string(rbLegacy))
+	}
+	if strings.Contains(logBuf.String(), legacyTok) {
+		t.Fatalf("legacy startup recovery log leaked token")
+	}
+	if auditRaw, err := os.ReadFile(filepath.Join(legacyState, "audit.jsonl")); err == nil && strings.Contains(string(auditRaw), legacyTok) {
+		t.Fatalf("legacy startup recovery audit leaked token")
+	}
+}
+
+func TestUCIDelayedReloadWaitUntilEffectiveBrokenAndHealthy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		breakAfter bool
+	}{
+		{name: "broken_after_late_reload_rolls_back", breakAfter: true},
+		{name: "healthy_after_late_reload_confirms", breakAfter: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastProbeFloor(t)
+
+			var mu sync.Mutex
+			effective := false
+			prober := stateProber{
+				fn: func() ProbeResult {
+					mu.Lock()
+					isEff := effective
+					mu.Unlock()
+					if isEff && tc.breakAfter {
+						return ProbeResult{OK: false, Err: "timeout"}
+					}
+					return ProbeResult{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}
+				},
+			}
+			s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+			md5File := filepath.Join(t.TempDir(), "config.md5")
+			oldSum, err := fileMD5Hex(filepath.Join(cfgDir, "network"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, md5File, oldSum+"  "+filepath.Join(cfgDir, "network")+"\n")
+			s.configMD5Path = md5File
+
+			s.mu.Lock()
+			s.config.RollbackProbe.Grace = 60 * time.Millisecond
+			s.config.RollbackProbe.Interval = 20 * time.Millisecond
+			s.config.RollbackProbe.Retries = 2
+			s.mu.Unlock()
+
+			logFile := filepath.Join(t.TempDir(), "ops.log")
+			installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+			// Stub ubus records when reload_config was invoked so we time from that event.
+			reloadMarker := filepath.Join(t.TempDir(), "reload_called")
+			binDir := t.TempDir()
+			ubusScript := `#!/bin/sh
+if [ "$1" = "call" ] && [ "$2" = "uci" ] && [ "$3" = "reload_config" ]; then
+  touch "` + reloadMarker + `"
+fi
+echo '{}'
+`
+			if err := os.WriteFile(filepath.Join(binDir, "ubus"), []byte(ubusScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			_, _, err = s.uciApply(context.Background(), "ops", "appr-late-"+tc.name, uciApplyIn{
+				Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "newval"}},
+				Timeout: 60,
+			})
+			if err != nil {
+				t.Fatalf("uciApply: %v", err)
+			}
+			if _, statErr := os.Stat(reloadMarker); statErr != nil {
+				t.Fatalf("expected ubus reload_config to be called")
+			}
+
+			s.mu.RLock()
+			var tok string
+			for k := range s.pending {
+				tok = k
+			}
+			s.mu.RUnlock()
+
+			// Sleep past grace (60ms) while reload_config has NOT yet applied the new config.
+			// Old network is still reachable, yet uci_confirm MUST remain blocked.
+			time.Sleep(110 * time.Millisecond)
+			if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "still in progress") {
+				t.Fatalf("old network allowed premature confirm before reload took effect: err=%v", err)
+			}
+
+			// Now simulate /sbin/reload_config finishing and the new config taking effect.
+			newSum, err := fileMD5Hex(filepath.Join(cfgDir, "network"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			effective = true
+			mu.Unlock()
+			writeFile(t, md5File, newSum+"  "+filepath.Join(cfgDir, "network")+"\n")
+
+			if tc.breakAfter {
+				waitForCondition(t, 2*time.Second, func() bool {
+					s.mu.RLock()
+					defer s.mu.RUnlock()
+					return len(s.pending) == 0
+				})
+				if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+					t.Fatalf("expected rollback after delayed outage, got: %q", got)
+				}
+			} else {
+				waitForCondition(t, 2*time.Second, func() bool {
+					s.mu.RLock()
+					defer s.mu.RUnlock()
+					p, ok := s.pending[tok]
+					return ok && p.ProbeStatus == probeStatusPassed
+				})
+				if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err != nil {
+					t.Fatalf("healthy change should confirm after reload took effect: %v", err)
+				}
+			}
+		})
 	}
 }
 

@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +27,7 @@ const (
 	probeStatusFailed         = "failed"
 
 	defaultRollbackProbeEnabled  = true
-	minRollbackProbeGrace        = 3 * time.Second // > OpenWrt rpcd's 2s async reload_config delay
+	minRollbackProbeGrace        = 5 * time.Second // > OpenWrt rpcd (2s) + procd trigger delay (1s) + reload
 	defaultRollbackProbeGrace    = 15 * time.Second
 	maxRollbackProbeGrace        = 120 * time.Second
 	defaultRollbackProbeInterval = 5 * time.Second
@@ -35,14 +40,17 @@ const (
 	minRollbackProbeRetries      = 1
 	maxRollbackProbeRetries      = 10
 	defaultProbeTCPPort          = "443"
+	defaultConfigMD5Path         = "/var/run/config.md5"
 )
 
 // Overridable in unit tests so fast tests do not sleep for real seconds while
-// production always enforces >= 3s grace (> rpcd's 2s async reload delay) and
-// a 5s confirmation reserve after the worst-case probe sequence.
+// production always enforces >= 5s grace (> rpcd 2s + procd 1s trigger delay),
+// a 2s settle period after /var/run/config.md5 updates, and a 5s confirm reserve.
 var (
 	minEffectiveProbeGrace = minRollbackProbeGrace
 	probeConfirmReserve    = 5 * time.Second
+	reloadSettleDelay      = 2 * time.Second
+	reloadPollInterval     = 200 * time.Millisecond
 )
 
 var (
@@ -401,4 +409,94 @@ func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, i
 		retries--
 	}
 	return grace, interval, probeTimeout, retries, nil
+}
+
+// ReloadState captures the post-commit checksums of modified UCI config files so the
+// watchdog can verify that OpenWrt's asynchronous /sbin/reload_config has actually
+// processed the new files (and waited out procd's trigger delay) before accepting
+// any connectivity probe as proof that the new network config works.
+type ReloadState struct {
+	MD5FilePath  string
+	TrackMD5File bool
+	ExpectedMD5s map[string]string
+	md5MatchedAt time.Time
+}
+
+func captureReloadState(cfgDir, md5FilePath string, configs []string) *ReloadState {
+	if md5FilePath == "" {
+		md5FilePath = defaultConfigMD5Path
+	}
+	rs := &ReloadState{
+		MD5FilePath:  md5FilePath,
+		ExpectedMD5s: make(map[string]string, len(configs)),
+	}
+	if _, err := os.Stat(md5FilePath); err == nil {
+		rs.TrackMD5File = true
+	}
+	for _, name := range configs {
+		if sum, err := fileMD5Hex(filepath.Join(cfgDir, name)); err == nil {
+			rs.ExpectedMD5s[name] = sum
+		}
+	}
+	return rs
+}
+
+// Applied reports whether the committed configs have been picked up by reload_config
+// and the post-trigger settle period has elapsed.
+func (rs *ReloadState) Applied(now time.Time) (bool, string) {
+	if rs == nil || !rs.TrackMD5File || len(rs.ExpectedMD5s) == 0 {
+		return true, ""
+	}
+	if rs.md5MatchedAt.IsZero() {
+		current, err := readConfigMD5File(rs.MD5FilePath)
+		if err != nil {
+			return false, "waiting for reload_config state"
+		}
+		for name, want := range rs.ExpectedMD5s {
+			if got, ok := current[name]; !ok || got != want {
+				return false, fmt.Sprintf("waiting for reload_config to apply %s", name)
+			}
+		}
+		rs.md5MatchedAt = now
+	}
+	if reloadSettleDelay > 0 && now.Sub(rs.md5MatchedAt) < reloadSettleDelay {
+		return false, "waiting for reloaded services to settle"
+	}
+	return true, ""
+}
+
+func fileMD5Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// readConfigMD5File parses OpenWrt's /var/run/config.md5 (`<md5>  /etc/config/<name>`)
+// and maps each config basename to its hex digest.
+func readConfigMD5File(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	out := map[string]string{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		out[filepath.Base(fields[1])] = strings.ToLower(fields[0])
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

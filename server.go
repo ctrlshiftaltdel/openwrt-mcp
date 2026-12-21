@@ -19,15 +19,16 @@ import (
 )
 
 type Server struct {
-	approvals    approvalQueue
-	configPath   string
-	statePath    string
-	uciConfigDir string // defaults to "/etc/config"; overridable in tests
-	audit        *Auditor
-	mfa          *MFAStore
-	tokens       *TokenStore
-	prober       Prober
-	sem          chan struct{}
+	approvals     approvalQueue
+	configPath    string
+	statePath     string
+	uciConfigDir  string // defaults to "/etc/config"; overridable in tests
+	configMD5Path string // defaults to "/var/run/config.md5"; overridable in tests
+	audit         *Auditor
+	mfa           *MFAStore
+	tokens        *TokenStore
+	prober        Prober
+	sem           chan struct{}
 
 	uciMu       sync.Mutex // serialises uciApply, uciConfirm, and rollback
 	rollingBack bool
@@ -91,18 +92,19 @@ func NewServer(configPath, statePath string) (*Server, error) {
 		cfgTime = st.ModTime()
 	}
 	s := &Server{
-		configPath:   configPath,
-		statePath:    statePath,
-		uciConfigDir: "/etc/config",
-		mfa:          mfa,
-		config:       cfg,
-		cfgTime:      cfgTime,
-		tokens:       tokens,
-		prober:       defaultProber{},
-		sem:          make(chan struct{}, maxConc),
-		audit:        NewAuditorWithGenerations(cfg.AuditPath, cfg.AuditMaxMB, cfg.AuditGenerations),
-		servers:      map[string]*mcp.Server{},
-		pending:      map[string]*pendingApply{},
+		configPath:    configPath,
+		statePath:     statePath,
+		uciConfigDir:  "/etc/config",
+		configMD5Path: defaultConfigMD5Path,
+		mfa:           mfa,
+		config:        cfg,
+		cfgTime:       cfgTime,
+		tokens:        tokens,
+		prober:        defaultProber{},
+		sem:           make(chan struct{}, maxConc),
+		audit:         NewAuditorWithGenerations(cfg.AuditPath, cfg.AuditMaxMB, cfg.AuditGenerations),
+		servers:       map[string]*mcp.Server{},
+		pending:       map[string]*pendingApply{},
 	}
 	s.approvals.setTTL(cfg.ApprovalTTL)
 	s.recoverPending()
@@ -327,6 +329,21 @@ func shortToken(tok string) string {
 	return tok[:8] + "..."
 }
 
+// redactRollbackText strips any confirm token or raw snapshot path (including legacy
+// openwrt-mcp-rollback-<token>.tar.gz filenames) from errors, status, logs, and audits.
+func redactRollbackText(s, token, snapshot string) string {
+	if snapshot != "" {
+		s = strings.ReplaceAll(s, snapshot, "<snapshot>")
+		if base := filepath.Base(snapshot); base != "" && base != "." && base != "/" {
+			s = strings.ReplaceAll(s, base, "<snapshot>")
+		}
+	}
+	if token != "" {
+		s = strings.ReplaceAll(s, token, "<redacted>")
+	}
+	return s
+}
+
 // uciChangeConfigs extracts only the unique config names from `uci changes` output
 // so secret option values (e.g. wireless PSKs) are never echoed in error messages or audit logs.
 func uciChangeConfigs(out string) []string {
@@ -509,22 +526,25 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 		return "", "", fmt.Errorf("create snapshot dir: %w", err)
 	}
 	token := randToken()
-	snapshot := filepath.Join(s.snapshotDir(), "openwrt-mcp-rollback-"+token+".tar.gz")
+	snapshotID := randToken()
+	snapshot := filepath.Join(s.snapshotDir(), "openwrt-mcp-snapshot-"+snapshotID+".tar.gz")
 	if out, err := run(ctx, defaultCmdTimeout,
 		append([]string{"tar", "-czf", snapshot, "-C", cfgDir}, names...)...); err != nil {
-		return "", "", fmt.Errorf("snapshot failed: %w\n%s", err, out)
+		return "", "", fmt.Errorf("snapshot failed: %w\n%s", err, redactRollbackText(out, token, snapshot))
 	}
 	_ = os.Chmod(snapshot, 0o600)
 
-	// Stage all changes. If ANY change fails, revert EVERY affected config so no partial
-	// staging leaks into /tmp/.uci.
+	// Stage all changes. If ANY change fails, revert EVERY affected config using a
+	// detached cleanup context so a canceled request never leaves partial staging.
 	for _, c := range in.Changes {
 		key := uciKey(c)
 		argv := uciArgv(c)
 		if _, err := run(ctx, defaultCmdTimeout, argv...); err != nil {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			for _, name := range names {
-				_, _ = run(ctx, defaultCmdTimeout, "uci", "revert", name)
+				_, _ = run(cleanupCtx, defaultCmdTimeout, "uci", "revert", name)
 			}
+			cleanupCancel()
 			_ = os.Remove(snapshot)
 			return "", "", fmt.Errorf("staging %s failed: %w", key, err)
 		}
@@ -551,27 +571,32 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 		s.mu.Lock()
 		delete(s.pending, token)
 		s.mu.Unlock()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		for _, name := range names {
-			_, _ = run(ctx, defaultCmdTimeout, "uci", "revert", name)
+			_, _ = run(cleanupCtx, defaultCmdTimeout, "uci", "revert", name)
 		}
+		cleanupCancel()
 		_ = os.Remove(snapshot)
 		return "", "", fmt.Errorf("persist pending rollback record failed: %w", err)
 	}
 
 	// Commit all affected configs. If ANY commit fails, immediately restore ALL configs
-	// from the snapshot.
+	// from the snapshot using an independent bounded context (never the caller's ctx).
 	for _, c := range names {
 		if out, err := run(ctx, defaultCmdTimeout, "uci", "commit", c); err != nil {
-			restoreErr := s.restoreSnapshot(ctx, snapshot, names)
+			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			restoreErr := s.restoreSnapshot(restoreCtx, snapshot, names)
+			restoreCancel()
 			if restoreErr != nil {
+				safeLastErr := redactRollbackText(fmt.Sprintf("commit %s failed (%v) and restore failed (%v)", c, err, restoreErr), token, snapshot)
 				s.mu.Lock()
 				p.RollbackFailed = true
-				p.LastError = fmt.Sprintf("commit %s failed (%v) and restore failed (%v)", c, err, restoreErr)
+				p.LastError = safeLastErr
 				s.mu.Unlock()
 				_ = s.savePending()
-				log.Printf("openwrt-mcp: CRITICAL: %s; snapshot preserved at %s", p.LastError, snapshot)
-				return "", "", fmt.Errorf("commit %s failed: %w\n%s\nCRITICAL: automatic restore also failed (%v); snapshot preserved at %s",
-					c, err, out, restoreErr, snapshot)
+				log.Printf("openwrt-mcp: CRITICAL: %s (for %s; snapshot preserved in state dir)", safeLastErr, shortToken(token))
+				return "", "", fmt.Errorf("commit %s failed: %w\n%s\nCRITICAL: automatic restore also failed (%s); manual recovery required from snapshots directory",
+					c, err, out, redactRollbackText(restoreErr.Error(), token, snapshot))
 			}
 			s.mu.Lock()
 			delete(s.pending, token)
@@ -580,19 +605,32 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 			return "", "", fmt.Errorf("commit %s failed (all configs restored): %w\n%s", c, err, out)
 		}
 	}
+
+	// Capture post-commit config checksums BEFORE calling reload_config so the watchdog
+	// can confirm OpenWrt's async /sbin/reload_config actually processed our new files.
+	var reloadState *ReloadState
+	if armProbeWatchdog {
+		reloadState = captureReloadState(cfgDir, s.configMD5Path, names)
+	}
+
 	reloadOut, reloadErr := run(ctx, defaultCmdTimeout, "ubus", "call", "uci", "reload_config", "{}")
 	if reloadErr != nil {
-		restoreErr := s.restoreSnapshot(ctx, snapshot, names)
+		// Use an independent bounded context so request cancellation during reload_config
+		// never aborts snapshot restoration.
+		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		restoreErr := s.restoreSnapshot(restoreCtx, snapshot, names)
+		restoreCancel()
 		if restoreErr != nil {
+			safeLastErr := redactRollbackText(fmt.Sprintf("reload_config failed (%v) and restore failed (%v)", reloadErr, restoreErr), token, snapshot)
 			s.mu.Lock()
 			p.RollbackFailed = true
 			p.ProbeStatus = probeStatusFailed
-			p.LastError = fmt.Sprintf("reload_config failed (%v) and restore failed (%v)", reloadErr, restoreErr)
+			p.LastError = safeLastErr
 			s.mu.Unlock()
 			_ = s.savePending()
-			log.Printf("openwrt-mcp: CRITICAL: %s; snapshot preserved at %s", p.LastError, snapshot)
-			return "", "", fmt.Errorf("reload_config failed: %w\n%s\nCRITICAL: automatic restore also failed (%v); snapshot preserved at %s",
-				reloadErr, reloadOut, restoreErr, snapshot)
+			log.Printf("openwrt-mcp: CRITICAL: %s (for %s; snapshot preserved in state dir)", safeLastErr, shortToken(token))
+			return "", "", fmt.Errorf("reload_config failed: %w\n%s\nCRITICAL: automatic restore also failed (%s); manual recovery required from snapshots directory",
+				reloadErr, reloadOut, redactRollbackText(restoreErr.Error(), token, snapshot))
 		}
 		s.mu.Lock()
 		delete(s.pending, token)
@@ -617,7 +655,7 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 
 	probeNotice := ""
 	if armProbeWatchdog {
-		go s.runProbeWatchdog(watchCtx, token, probeCfg.Targets, probeGrace, probeInterval, probeTimeout, probeRetries)
+		go s.runProbeWatchdog(watchCtx, token, probeCfg.Targets, reloadState, probeGrace, probeInterval, probeTimeout, probeRetries)
 		probeNotice = fmt.Sprintf(
 			"WAN GUARD ACTIVE: checking %s after %s grace (%d attempt(s), %s timeout, %s interval).\n"+
 				"uci_confirm will be accepted once connectivity passes, or rollback triggers automatically on outage.\n\n",
@@ -646,9 +684,42 @@ func (s *Server) activeProber() Prober {
 	return defaultProber{}
 }
 
-func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []string, grace, interval, probeTimeout time.Duration, retries int) {
+func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []string, reloadState *ReloadState, grace, interval, probeTimeout time.Duration, retries int) {
+	graceDeadline := time.Now().Add(grace)
 	if grace > 0 {
 		t := time.NewTimer(grace)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+
+	// Wait until OpenWrt's async reload_config has actually processed the committed
+	// configs and services have settled before probing, so the old network can never
+	// pass verification for a broken new config.
+	pollStep := reloadPollInterval
+	if pollStep <= 0 {
+		pollStep = 200 * time.Millisecond
+	}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		now := time.Now()
+		applied, detail := reloadState.Applied(now)
+		if applied && !now.Before(graceDeadline) {
+			break
+		}
+		if detail != "" {
+			s.mu.Lock()
+			if p, ok := s.pending[token]; ok {
+				p.ProbeDetail = detail
+			}
+			s.mu.Unlock()
+		}
+		t := time.NewTimer(pollStep)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -725,11 +796,11 @@ func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, 
 	}
 	if p.RollbackFailed {
 		s.mu.Unlock()
-		return "", "", fmt.Errorf("cannot confirm: automatic rollback failed for %s; manual recovery required from %s", strings.Join(p.Configs, ", "), p.Snapshot)
+		return "", "", fmt.Errorf("cannot confirm: automatic rollback failed for %s; manual recovery required from snapshots directory", strings.Join(p.Configs, ", "))
 	}
 	if p.Client != "" && client != "" && p.Client != client {
 		s.mu.Unlock()
-		return "", "", fmt.Errorf("denied: token %q belongs to client %q, not %q", token, p.Client, client)
+		return "", "", fmt.Errorf("denied: token %q belongs to client %q, not %q", shortToken(token), p.Client, client)
 	}
 	if p.ProbeStatus == probeStatusChecking {
 		detail := p.ProbeDetail
@@ -786,12 +857,13 @@ func (s *Server) rollback(token, reason string) {
 	err := s.restoreSnapshot(ctx, p.Snapshot, p.Configs)
 	if err != nil {
 		// Preserve pending record and snapshot for manual recovery and block uci_confirm.
+		safeErr := redactRollbackText(err.Error(), p.Token, p.Snapshot)
 		s.mu.Lock()
 		p.RollbackFailed = true
-		p.LastError = err.Error()
+		p.LastError = safeErr
 		s.mu.Unlock()
 		_ = s.savePending()
-		msg := fmt.Sprintf("ROLLBACK FAILED (%s): %v (snapshot preserved at %s)", reason, err, p.Snapshot)
+		msg := fmt.Sprintf("ROLLBACK FAILED (%s) for %s: %s (snapshot preserved in state dir)", reason, shortToken(p.Token), safeErr)
 		log.Printf("openwrt-mcp: %s", msg)
 		s.audit.Record(AuditEvent{
 			Approval: p.ApprovalID,
@@ -801,7 +873,7 @@ func (s *Server) rollback(token, reason string) {
 			Scope:    strings.Join(p.Configs, " "),
 			Outcome:  OutcomeError,
 			Summary:  msg,
-			Error:    err.Error(),
+			Error:    safeErr,
 		})
 		return
 	}
@@ -826,10 +898,10 @@ func (s *Server) rollback(token, reason string) {
 
 func (s *Server) restoreSnapshot(ctx context.Context, snapshot string, configs []string) error {
 	if _, err := os.Stat(snapshot); err != nil {
-		return fmt.Errorf("snapshot %s missing: %w", snapshot, err)
+		return fmt.Errorf("snapshot file missing")
 	}
 	if out, err := run(ctx, defaultCmdTimeout, "tar", "-xzf", snapshot, "-C", s.configDir()); err != nil {
-		return fmt.Errorf("restore failed: %w\n%s", err, out)
+		return fmt.Errorf("restore failed: %w\n%s", err, redactRollbackText(out, "", snapshot))
 	}
 	for _, c := range configs {
 		_, _ = run(ctx, defaultCmdTimeout, "uci", "revert", c)
@@ -915,10 +987,11 @@ func (s *Server) recoverPending() {
 		}
 		log.Printf("openwrt-mcp: unconfirmed apply %s found at startup, rolling back %s", shortToken(p.Token), strings.Join(p.Configs, ", "))
 		if err := s.restoreSnapshot(ctx, p.Snapshot, p.Configs); err != nil {
+			safeErr := redactRollbackText(err.Error(), p.Token, p.Snapshot)
 			p.RollbackFailed = true
-			p.LastError = err.Error()
+			p.LastError = safeErr
 			failed = append(failed, p)
-			log.Printf("openwrt-mcp: recovery rollback failed for %s (data preserved): %v", shortToken(p.Token), err)
+			log.Printf("openwrt-mcp: recovery rollback failed for %s (data preserved): %s", shortToken(p.Token), safeErr)
 			s.audit.Record(AuditEvent{
 				Approval: p.ApprovalID,
 				Time:     nowISO(),
@@ -926,8 +999,8 @@ func (s *Server) recoverPending() {
 				Tool:     "uci_rollback",
 				Scope:    strings.Join(p.Configs, " "),
 				Outcome:  OutcomeError,
-				Summary:  fmt.Sprintf("startup recovery failed for %s (snapshot preserved at %s)", shortToken(p.Token), p.Snapshot),
-				Error:    err.Error(),
+				Summary:  fmt.Sprintf("startup recovery failed for %s (snapshot preserved in state dir)", shortToken(p.Token)),
+				Error:    safeErr,
 			})
 			continue
 		}
