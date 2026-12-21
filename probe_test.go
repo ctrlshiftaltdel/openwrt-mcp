@@ -74,15 +74,18 @@ func withFastProbeFloor(t *testing.T) {
 	t.Helper()
 	origGrace := minEffectiveProbeGrace
 	origReserve := probeConfirmReserve
+	origSlack := probeScheduleSlack
 	origSettle := reloadSettleDelay
 	origPoll := reloadPollInterval
 	minEffectiveProbeGrace = 0
 	probeConfirmReserve = 0
+	probeScheduleSlack = 0
 	reloadSettleDelay = 30 * time.Millisecond
 	reloadPollInterval = 10 * time.Millisecond
 	t.Cleanup(func() {
 		minEffectiveProbeGrace = origGrace
 		probeConfirmReserve = origReserve
+		probeScheduleSlack = origSlack
 		reloadSettleDelay = origSettle
 		reloadPollInterval = origPoll
 	})
@@ -188,16 +191,20 @@ func TestProbeConfigParsingAndValidation(t *testing.T) {
 }
 
 func TestPlanProbeScheduleBudgetAndReloadFloor(t *testing.T) {
-	cfg := defaultProbeConfig() // grace=15s, interval=5s, timeout=3s, retries=3, confirmReserve=5s
+	cfg := defaultProbeConfig() // grace=15s, interval=5s, timeout=3s, retries=3, confirmReserve=5s, slack=1s
 
-	// 3s and 18s windows cannot fit grace(15s) + probe(3s) + confirmReserve(5s) = 23s.
-	for _, short := range []time.Duration{3 * time.Second, 18 * time.Second, 22 * time.Second} {
+	// Windows < grace(15s) + probe(3s) + confirmReserve(5s) + slack(1s) = 24s must be rejected.
+	for _, short := range []time.Duration{3 * time.Second, 18 * time.Second, 23 * time.Second} {
 		if _, _, _, _, err := planProbeSchedule(cfg, short); err == nil {
 			t.Fatalf("expected timeout %s to be rejected as too short", short)
 		}
 	}
+	// 24s minimum window fits 1 retry with 1s scheduling slack.
+	if _, _, _, retries24, err := planProbeSchedule(cfg, 24*time.Second); err != nil || retries24 != 1 {
+		t.Fatalf("expected 24s minimum window to fit 1 retry, got retries=%d err=%v", retries24, err)
+	}
 
-	// 30s window: budget=25s -> 1 retry needs 18s (fits), 2 retries need 15+6+5=26s (exceeds).
+	// 30s window: budget=24s -> 1 retry needs 18s (fits), 2 retries need 15+6+5=26s (exceeds).
 	grace, interval, pto, retries, err := planProbeSchedule(cfg, 30*time.Second)
 	if err != nil {
 		t.Fatalf("30s window should fit 1 retry: %v", err)
@@ -206,10 +213,10 @@ func TestPlanProbeScheduleBudgetAndReloadFloor(t *testing.T) {
 		t.Fatalf("unexpected 30s schedule: grace=%s interval=%s timeout=%s retries=%d", grace, interval, pto, retries)
 	}
 
-	// 39s window: budget=34s -> 3 retries need 15 + 3*3 + 2*5 = 34s (exact fit).
-	_, _, _, retries39, err := planProbeSchedule(cfg, 39*time.Second)
-	if err != nil || retries39 != 3 {
-		t.Fatalf("expected 39s window to fit 3 retries, got retries=%d err=%v", retries39, err)
+	// 40s window: budget=34s -> 3 retries need 15 + 3*3 + 2*5 = 34s (exact fit with 1s slack).
+	_, _, _, retries40, err := planProbeSchedule(cfg, 40*time.Second)
+	if err != nil || retries40 != 3 {
+		t.Fatalf("expected 40s window to fit 3 retries, got retries=%d err=%v", retries40, err)
 	}
 
 	// 90s default window: fits all 3 retries with full grace.
@@ -219,14 +226,16 @@ func TestPlanProbeScheduleBudgetAndReloadFloor(t *testing.T) {
 	}
 
 	// Even if cfg.Grace is 0, production floor keeps grace >= 5s (> rpcd 2s + procd 1s trigger delay).
+	// With probeTimeout=1s, confirmReserve=5s, slack=1s: 11s is rejected, 12s fits 1 retry.
 	zeroGrace := cfg
 	zeroGrace.Grace = 0
-	if _, _, _, _, err := planProbeSchedule(zeroGrace, 10*time.Second); err == nil {
-		t.Fatal("expected 10s window to be rejected under 5s reload grace floor")
+	zeroGrace.Timeout = 1 * time.Second
+	if _, _, _, _, err := planProbeSchedule(zeroGrace, 11*time.Second); err == nil {
+		t.Fatal("expected 11s window to be rejected under 5s reload grace floor + 1s slack")
 	}
-	g, _, _, _, err := planProbeSchedule(zeroGrace, 20*time.Second)
-	if err != nil || g < 5*time.Second {
-		t.Fatalf("expected grace >= 5s floor, got grace=%s err=%v", g, err)
+	g, _, _, retries12, err := planProbeSchedule(zeroGrace, 12*time.Second)
+	if err != nil || g < 5*time.Second || retries12 != 1 {
+		t.Fatalf("expected 12s minimum window with grace >= 5s and 1 retry, got grace=%s retries=%d err=%v", g, retries12, err)
 	}
 }
 
@@ -873,11 +882,14 @@ func TestUCIReloadStateFailClosedOnMissingAppearingAndPartial(t *testing.T) {
 		logFile := filepath.Join(t.TempDir(), "ops.log")
 		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
 
-		// Stub uci where `uci show firewall` fails while `uci show network` succeeds.
+		// Stub uci where `uci show firewall` succeeds pre-commit (so verifyReloadBaseline
+		// passes) and fails post-commit (so captureReloadState hits a partial read failure).
+		fwCommittedFlag := filepath.Join(t.TempDir(), "fw_committed")
 		binDir := t.TempDir()
 		uciScript := `#!/bin/sh
 set -eu
 CFGDIR="` + cfgDir + `"
+FWFLAG="` + fwCommittedFlag + `"
 cmd="$1"; shift
 case "$cmd" in
   changes)
@@ -896,9 +908,12 @@ case "$cmd" in
       cat "$CFGDIR/.staged_$1" >> "$CFGDIR/$1"
       rm -f "$CFGDIR/.staged_$1"
     fi
+    if [ "$1" = "firewall" ]; then
+      touch "$FWFLAG"
+    fi
     ;;
   show)
-    if [ "$1" = "firewall" ]; then
+    if [ "$1" = "firewall" ] && [ -f "$FWFLAG" ]; then
       echo "uci: parse error" >&2
       exit 1
     fi
@@ -948,6 +963,276 @@ esac
 			t.Fatalf("firewall not rolled back: %q", got)
 		}
 	})
+
+	t.Run("unrelated_entry_present_target_missing_refuses", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		// config.md5 has only an unrelated system entry; target network is missing.
+		writeFile(t, s.configMD5Path, md5HexString("original-system\n")+"  /var/run/config.check/system\n")
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		_, _, err := s.uciApply(context.Background(), "ops", "appr-missing-target", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "broken"}},
+			Timeout: 60,
+		})
+		if err == nil || !strings.Contains(err.Error(), "missing valid entry for network") {
+			t.Fatalf("expected refusal when target network is missing from config.md5, got: %v", err)
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("network must not be mutated when absent from config.md5: %q", got)
+		}
+	})
+
+	t.Run("multi_config_missing_one_entry_refuses", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		writeFile(t, filepath.Join(cfgDir, "firewall"), "original-firewall\n")
+		// config.md5 has network, but firewall is missing.
+		writeFile(t, s.configMD5Path, md5HexString("original-network\n")+"  /var/run/config.check/network\n")
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		_, _, err := s.uciApply(context.Background(), "ops", "appr-missing-fw", uciApplyIn{
+			Changes: []UCIChange{
+				{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"},
+				{Config: "firewall", Section: "wan", Option: "input", Value: "REJECT"},
+			},
+			Timeout: 60,
+		})
+		if err == nil || !strings.Contains(err.Error(), "missing valid entry for firewall") {
+			t.Fatalf("expected refusal when firewall is missing from config.md5, got: %v", err)
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("network must not be mutated on multi-config baseline refusal: %q", got)
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "firewall")); got != "original-firewall\n" {
+			t.Fatalf("firewall must not be mutated on multi-config baseline refusal: %q", got)
+		}
+	})
+
+	t.Run("stale_or_corrupt_baseline_entry_refuses", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		// 1. Stale digest (valid 32-hex MD5, but does not match current uci show network).
+		writeFile(t, s.configMD5Path, md5HexString("outdated-network\n")+"  /var/run/config.check/network\n")
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-stale", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 60,
+		}); err == nil || !strings.Contains(err.Error(), "stale or out of sync") {
+			t.Fatalf("expected stale baseline refusal, got: %v", err)
+		}
+
+		// 2. Corrupt non-hex digest must be rejected.
+		writeFile(t, s.configMD5Path, "not-a-valid-md5  /var/run/config.check/network\n"+md5HexString("original-system\n")+"  /var/run/config.check/system\n")
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-corrupt", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 60,
+		}); err == nil || !strings.Contains(err.Error(), "missing valid entry for network") {
+			t.Fatalf("expected corrupt digest refusal, got: %v", err)
+		}
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("network must not be mutated on stale/corrupt baseline: %q", got)
+		}
+	})
+}
+
+func TestUCIReloadStateDriftDisappearAndReStabilize(t *testing.T) {
+	t.Run("match_then_revert_during_grace_blocks_confirm_and_rolls_back", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond}},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		md5File := s.configMD5Path
+		t.Setenv("OPENWRT_MCP_TEST_MD5FILE", "")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 250 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 30 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-revert-grace", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 1,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok string
+		for k := range s.pending {
+			tok = k
+		}
+		s.mu.RUnlock()
+
+		// Briefly match new config.md5, let settle (30ms) pass while still inside grace (250ms),
+		// then revert config.md5 back to old digest before grace finishes.
+		newMD5 := md5HexString(readFile(t, filepath.Join(cfgDir, "network")))
+		oldMD5 := md5HexString("original-network\n")
+		writeFile(t, md5File, newMD5+"  /var/run/config.check/network\n")
+		time.Sleep(80 * time.Millisecond)
+		writeFile(t, md5File, oldMD5+"  /var/run/config.check/network\n")
+
+		// Past grace (250ms), confirm must stay blocked because config.md5 reverted.
+		time.Sleep(240 * time.Millisecond)
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "still in progress") {
+			t.Fatalf("reverted config.md5 must block confirm, got: %v", err)
+		}
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("expected rollback after config.md5 reverted, got: %q", got)
+		}
+	})
+
+	t.Run("match_then_disappear_then_restabilize_confirms", func(t *testing.T) {
+		withFastProbeFloor(t)
+		reloadSettleDelay = 80 * time.Millisecond
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		md5File := s.configMD5Path
+		t.Setenv("OPENWRT_MCP_TEST_MD5FILE", "")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 120 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 30 * time.Millisecond
+		s.config.RollbackProbe.Retries = 2
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-restabilize", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 5,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok string
+		for k := range s.pending {
+			tok = k
+		}
+		s.mu.RUnlock()
+
+		newMD5 := md5HexString(readFile(t, filepath.Join(cfgDir, "network")))
+		// Match briefly, then delete config.md5 before grace expires.
+		writeFile(t, md5File, newMD5+"  /var/run/config.check/network\n")
+		time.Sleep(40 * time.Millisecond)
+		_ = os.Remove(md5File)
+		time.Sleep(140 * time.Millisecond)
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "still in progress") {
+			t.Fatalf("missing config.md5 must keep confirm blocked, got: %v", err)
+		}
+
+		// Re-write matching config.md5; settle timer must restart and then allow probe + confirm.
+		writeFile(t, md5File, newMD5+"  /var/run/config.check/network\n")
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err != nil {
+			t.Fatalf("uciConfirm after re-stabilization failed: %v", err)
+		}
+	})
+}
+
+func TestUCIProbeMinimumWindowWorksWithRealTimers(t *testing.T) {
+	origGrace, origReserve, origSlack, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval
+	minEffectiveProbeGrace = 0
+	probeConfirmReserve = 400 * time.Millisecond
+	probeScheduleSlack = 100 * time.Millisecond
+	reloadSettleDelay = 200 * time.Millisecond
+	reloadPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() {
+		minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSlack, origSettle, origPoll
+	})
+
+	prober := &sequenceProber{
+		results: []ProbeResult{
+			{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+			{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+		},
+	}
+	s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+	s.mu.Lock()
+	// Exact minimum window for Timeout=1s: grace(400ms) + probe(100ms) + confirmReserve(400ms) + slack(100ms) = 1000ms.
+	s.config.RollbackProbe.Grace = 400 * time.Millisecond
+	s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+	s.config.RollbackProbe.Interval = 50 * time.Millisecond
+	s.config.RollbackProbe.Retries = 2
+	s.mu.Unlock()
+
+	logFile := filepath.Join(t.TempDir(), "ops.log")
+	installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+	if _, _, err := s.uciApply(context.Background(), "ops", "appr-min-win", uciApplyIn{
+		Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+		Timeout: 1,
+	}); err != nil {
+		t.Fatalf("exact minimum window should be accepted: %v", err)
+	}
+	s.mu.RLock()
+	var tok string
+	var deadline time.Time
+	for k, p := range s.pending {
+		tok = k
+		deadline = p.Deadline
+	}
+	s.mu.RUnlock()
+
+	waitForCondition(t, 900*time.Millisecond, func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		p, ok := s.pending[tok]
+		return ok && p.ProbeStatus == probeStatusPassed
+	})
+	if prober.Calls() < 2 {
+		t.Fatalf("expected baseline + at least 1 post-reload probe on minimum window, got %d calls", prober.Calls())
+	}
+	if rem := time.Until(deadline); rem < probeConfirmReserve {
+		t.Fatalf("confirm buffer eroded on minimum window: remaining %s < reserve %s", rem, probeConfirmReserve)
+	}
+	if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err != nil {
+		t.Fatalf("uciConfirm on minimum window failed: %v", err)
+	}
+
+	// Removing the 100ms slack (grace=500ms -> 500+100+400+100=1100ms > 1000ms) must be rejected upfront.
+	s.mu.Lock()
+	s.config.RollbackProbe.Grace = 500 * time.Millisecond
+	s.mu.Unlock()
+	if _, _, err := s.uciApply(context.Background(), "ops", "appr-no-slack", uciApplyIn{
+		Changes: []UCIChange{{Config: "network", Section: "wan", Option: "mtu", Value: "1492"}},
+		Timeout: 1,
+	}); err == nil || !strings.Contains(err.Error(), "too short") {
+		t.Fatalf("expected zero-slack window to be rejected upfront, got: %v", err)
+	}
 }
 
 func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
@@ -963,13 +1248,14 @@ func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
 	}
 
 	t.Run("immediate_match_runs_settle_in_parallel_and_preserves_confirm_buffer", func(t *testing.T) {
-		origGrace, origReserve, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval
+		origGrace, origReserve, origSlack, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval
 		minEffectiveProbeGrace = 0
 		probeConfirmReserve = 1000 * time.Millisecond
+		probeScheduleSlack = 0
 		reloadSettleDelay = 300 * time.Millisecond
 		reloadPollInterval = 10 * time.Millisecond
 		t.Cleanup(func() {
-			minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSettle, origPoll
+			minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSlack, origSettle, origPoll
 		})
 
 		prober := &sequenceProber{
@@ -1040,13 +1326,14 @@ func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
 	})
 
 	t.Run("delayed_match_insufficient_budget_preserves_rollback", func(t *testing.T) {
-		origGrace, origReserve, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval
+		origGrace, origReserve, origSlack, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval
 		minEffectiveProbeGrace = 0
 		probeConfirmReserve = 600 * time.Millisecond
+		probeScheduleSlack = 0
 		reloadSettleDelay = 150 * time.Millisecond
 		reloadPollInterval = 10 * time.Millisecond
 		t.Cleanup(func() {
-			minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSettle, origPoll
+			minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSlack, origSettle, origPoll
 		})
 
 		prober := &sequenceProber{
@@ -1091,13 +1378,14 @@ func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
 	})
 
 	t.Run("delayed_match_shrinks_retries_to_fit_remaining_budget", func(t *testing.T) {
-		origGrace, origReserve, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval
+		origGrace, origReserve, origSlack, origSettle, origPoll := minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval
 		minEffectiveProbeGrace = 0
 		probeConfirmReserve = 1000 * time.Millisecond
+		probeScheduleSlack = 0
 		reloadSettleDelay = 100 * time.Millisecond
 		reloadPollInterval = 10 * time.Millisecond
 		t.Cleanup(func() {
-			minEffectiveProbeGrace, probeConfirmReserve, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSettle, origPoll
+			minEffectiveProbeGrace, probeConfirmReserve, probeScheduleSlack, reloadSettleDelay, reloadPollInterval = origGrace, origReserve, origSlack, origSettle, origPoll
 		})
 
 		prober := &sequenceProber{

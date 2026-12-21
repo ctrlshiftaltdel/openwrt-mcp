@@ -50,6 +50,7 @@ const (
 var (
 	minEffectiveProbeGrace = minRollbackProbeGrace
 	probeConfirmReserve    = 5 * time.Second
+	probeScheduleSlack     = 1 * time.Second
 	reloadSettleDelay      = 2 * time.Second
 	reloadPollInterval     = 200 * time.Millisecond
 )
@@ -364,15 +365,16 @@ func probeSingleTarget(ctx context.Context, target string, timeout time.Duration
 
 // planProbeSchedule computes the watchdog schedule from cfg and rollbackTimeout,
 // accounting for grace (run in parallel with reload settle), per-attempt probe
-// timeout, inter-attempt interval, and a confirmation reserve:
+// timeout, inter-attempt interval, confirmation reserve, and timer/polling slack:
 //
 //	worstCase(r) = effectiveGrace + r*probeTimeout + (r-1)*interval
-//	required     = worstCase(r) + probeConfirmReserve <= rollbackTimeout
+//	required     = worstCase(r) + probeConfirmReserve + probeScheduleSlack <= rollbackTimeout
 //
 // It never compresses grace below minEffectiveProbeGrace (5s in production, above
 // OpenWrt rpcd's 2s + procd's 1s trigger delay) or reloadSettleDelay. If
-// rollbackTimeout cannot fit even a single probe plus confirmation reserve, it
-// returns an error so uci_apply rejects the request before mutating any UCI state.
+// rollbackTimeout cannot fit even a single probe plus confirmation reserve and
+// scheduling slack, it returns an error so uci_apply rejects the request before
+// mutating any UCI state.
 func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, interval, probeTimeout time.Duration, retries int, err error) {
 	grace = cfg.Grace
 	if grace < minEffectiveProbeGrace {
@@ -395,17 +397,17 @@ func planProbeSchedule(cfg ProbeConfig, rollbackTimeout time.Duration) (grace, i
 	if effectiveGrace < reloadSettleDelay {
 		effectiveGrace = reloadSettleDelay
 	}
-	minRequired := effectiveGrace + probeTimeout + probeConfirmReserve
+	minRequired := effectiveGrace + probeTimeout + probeConfirmReserve + probeScheduleSlack
 	if rollbackTimeout < minRequired {
 		return 0, 0, 0, 0, fmt.Errorf(
-			"timeout %s is too short for WAN connectivity guard (need at least %s: grace %s + probe %s + confirm buffer %s)",
-			rollbackTimeout, minRequired, effectiveGrace, probeTimeout, probeConfirmReserve,
+			"timeout %s is too short for WAN connectivity guard (need at least %s: grace %s + probe %s + confirm buffer %s + %s slack)",
+			rollbackTimeout, minRequired, effectiveGrace, probeTimeout, probeConfirmReserve, probeScheduleSlack,
 		)
 	}
 
 	// Pick the largest retry count <= cfg.Retries whose worst-case duration fits
-	// inside rollbackTimeout - probeConfirmReserve.
-	budget := rollbackTimeout - probeConfirmReserve
+	// inside rollbackTimeout - probeConfirmReserve - probeScheduleSlack.
+	budget := rollbackTimeout - probeConfirmReserve - probeScheduleSlack
 	for retries > 1 {
 		worstCase := effectiveGrace + time.Duration(retries)*probeTimeout + time.Duration(retries-1)*interval
 		if worstCase <= budget {
@@ -453,9 +455,11 @@ type ReloadState struct {
 }
 
 // verifyReloadBaseline checks that OpenWrt's /var/run/config.md5 exists, is
-// readable, and contains at least one entry. OpenWrt's /sbin/reload_config only
-// emits procd config.change events when a prior config.md5 file already exists.
-func verifyReloadBaseline(md5FilePath string) error {
+// readable, and contains a valid, up-to-date MD5 entry matching the current
+// `uci show` output for EVERY target config. OpenWrt's /sbin/reload_config runs
+// `md5sum -c` on the existing manifest and only emits procd config.change events
+// for configs already listed in that manifest.
+func verifyReloadBaseline(ctx context.Context, md5FilePath string, configs []string) error {
 	if md5FilePath == "" {
 		md5FilePath = defaultConfigMD5Path
 	}
@@ -465,6 +469,19 @@ func verifyReloadBaseline(md5FilePath string) error {
 	}
 	if len(entries) == 0 {
 		return fmt.Errorf("reload_config baseline state is empty")
+	}
+	for _, name := range configs {
+		want, ok := entries[name]
+		if !ok {
+			return fmt.Errorf("reload_config baseline state is missing valid entry for %s", name)
+		}
+		got, err := uciShowMD5Hex(ctx, name)
+		if err != nil {
+			return fmt.Errorf("unable to verify pre-apply reload checksum for %s", name)
+		}
+		if want != got {
+			return fmt.Errorf("reload_config baseline state for %s is stale or out of sync", name)
+		}
 	}
 	return nil
 }
@@ -477,8 +494,9 @@ func captureReloadState(ctx context.Context, md5FilePath string, configs []strin
 		MD5FilePath:  md5FilePath,
 		ExpectedMD5s: make(map[string]string, len(configs)),
 	}
-	if err := verifyReloadBaseline(md5FilePath); err != nil {
-		rs.UnverifiableReason = err.Error()
+	entries, err := readConfigMD5File(md5FilePath)
+	if err != nil || len(entries) == 0 {
+		rs.UnverifiableReason = "reload_config baseline state is missing or unreadable"
 		return rs
 	}
 	if len(configs) == 0 {
@@ -486,6 +504,10 @@ func captureReloadState(ctx context.Context, md5FilePath string, configs []strin
 		return rs
 	}
 	for _, name := range configs {
+		if _, ok := entries[name]; !ok {
+			rs.UnverifiableReason = fmt.Sprintf("reload_config baseline state is missing valid entry for %s", name)
+			return rs
+		}
 		sum, err := uciShowMD5Hex(ctx, name)
 		if err != nil {
 			rs.UnverifiableReason = fmt.Sprintf("unable to verify reload checksum for %s", name)
@@ -496,8 +518,10 @@ func captureReloadState(ctx context.Context, md5FilePath string, configs []strin
 	return rs
 }
 
-// Applied reports whether the committed configs have been picked up by reload_config
-// and the post-trigger settle period has elapsed. Missing, unreadable, or partially
+// Applied continuously verifies that the committed configs are currently present
+// and matching in /var/run/config.md5 and have remained matched for the full
+// post-trigger settle period. If the state file disappears or any config reverts
+// or changes, the settle timer resets. Missing, unreadable, or partially
 // verifiable state fails closed (returns false) so uci_confirm stays blocked and
 // rollback protection remains active.
 func (rs *ReloadState) Applied(now time.Time) (bool, string) {
@@ -510,16 +534,18 @@ func (rs *ReloadState) Applied(now time.Time) (bool, string) {
 	if len(rs.ExpectedMD5s) == 0 {
 		return false, "reload_config checksums unavailable"
 	}
+	current, err := readConfigMD5File(rs.MD5FilePath)
+	if err != nil {
+		rs.md5MatchedAt = time.Time{}
+		return false, "waiting for reload_config state"
+	}
+	for name, want := range rs.ExpectedMD5s {
+		if got, ok := current[name]; !ok || got != want {
+			rs.md5MatchedAt = time.Time{}
+			return false, fmt.Sprintf("waiting for reload_config to apply %s", name)
+		}
+	}
 	if rs.md5MatchedAt.IsZero() {
-		current, err := readConfigMD5File(rs.MD5FilePath)
-		if err != nil {
-			return false, "waiting for reload_config state"
-		}
-		for name, want := range rs.ExpectedMD5s {
-			if got, ok := current[name]; !ok || got != want {
-				return false, fmt.Sprintf("waiting for reload_config to apply %s", name)
-			}
-		}
 		rs.md5MatchedAt = now
 	}
 	if reloadSettleDelay > 0 && now.Sub(rs.md5MatchedAt) < reloadSettleDelay {
@@ -552,8 +578,21 @@ func uciShowMD5Hex(ctx context.Context, configName string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func isValidMD5Hex(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // readConfigMD5File parses OpenWrt's /var/run/config.md5 (`<md5>  /var/run/config.check/<name>`)
-// and maps each config basename to its hex digest.
+// and maps each config basename to its validated 32-char lowercase hex digest.
 func readConfigMD5File(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -567,7 +606,11 @@ func readConfigMD5File(path string) (map[string]string, error) {
 		if len(fields) < 2 {
 			continue
 		}
-		out[filepath.Base(fields[1])] = strings.ToLower(fields[0])
+		sum := strings.ToLower(fields[0])
+		if !isValidMD5Hex(sum) {
+			continue
+		}
+		out[filepath.Base(fields[1])] = sum
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err

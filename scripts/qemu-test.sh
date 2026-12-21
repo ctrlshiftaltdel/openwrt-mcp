@@ -151,7 +151,7 @@ ubus call uci reload_config '{{}}'
 MATCHED=0
 i=0
 while [ "$i" -lt 20 ]; do
-  ACTUAL_MD5=$(awk '/\/system$/{{print $1; exit}}' /var/run/config.md5 2>/dev/null || true)
+  ACTUAL_MD5=$(awk '/\\/system$/{{print $1; exit}}' /var/run/config.md5 2>/dev/null || true)
   if [ "$ACTUAL_MD5" = "$EXPECTED_MD5" ]; then
     MATCHED=1
     break

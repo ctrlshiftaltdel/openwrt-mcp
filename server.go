@@ -508,8 +508,8 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 		// via MCP is never deadlocked.
 		base := s.activeProber().Check(ctx, probeCfg.Targets, probeTimeout)
 		if base.OK {
-			if err := verifyReloadBaseline(s.configMD5Path); err != nil {
-				return "", "", fmt.Errorf("refusing WAN-guarded apply: %w (run reload_config first to initialize /var/run/config.md5, or disable rollback_probe)", err)
+			if err := verifyReloadBaseline(ctx, s.configMD5Path, names); err != nil {
+				return "", "", fmt.Errorf("refusing WAN-guarded apply: %w (run reload_config first to sync /var/run/config.md5, or disable rollback_probe)", err)
 			}
 			probeStatus = probeStatusChecking
 			probeDetail = fmt.Sprintf("baseline ok via %s (%dms); verifying after reload", safeProbeTargetLabel(base.Target), base.Latency.Milliseconds())
@@ -713,91 +713,32 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 		pollStep = 200 * time.Millisecond
 	}
 	for {
-		if ctx.Err() != nil {
-			return
-		}
-		now := time.Now()
-		applied, detail := reloadState.Applied(now)
-		if applied && !now.Before(graceDeadline) {
-			break
-		}
-		if detail == "" && now.Before(graceDeadline) {
-			detail = "waiting for post-reload grace period"
-		}
-		if detail != "" {
-			s.mu.Lock()
-			if p, ok := s.pending[token]; ok {
-				p.ProbeDetail = detail
-			}
-			s.mu.Unlock()
-		}
-		waitDur := pollStep
-		if applied && now.Before(graceDeadline) {
-			if rem := graceDeadline.Sub(now); rem < waitDur {
-				waitDur = rem
-			}
-		}
-		t := time.NewTimer(waitDur)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-		}
-	}
-
-	// Recompute how many probe attempts fit within the remaining rollback window
-	// while preserving probeConfirmReserve. If reload took too long, keep
-	// uci_confirm blocked and let the rollback timer restore the snapshot.
-	allowedRetries := remainingProbeRetries(time.Until(deadline), interval, probeTimeout, retries)
-	if allowedRetries == 0 {
-		s.mu.Lock()
-		if p, ok := s.pending[token]; ok {
-			p.ProbeDetail = "reload finished too late for WAN probe budget; waiting for automatic rollback"
-		}
-		s.mu.Unlock()
-		log.Printf("openwrt-mcp: reload finished too late for WAN probe budget on %s; preserving rollback protection", shortToken(token))
-		<-ctx.Done()
-		return
-	}
-
-	for attempt := 1; attempt <= allowedRetries; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		res := s.activeProber().Check(ctx, targets, probeTimeout)
-		if ctx.Err() != nil {
-			return
-		}
-		if res.OK {
-			label := safeProbeTargetLabel(res.Target)
-			s.uciMu.Lock()
+		for {
 			if ctx.Err() != nil {
-				s.uciMu.Unlock()
 				return
 			}
-			s.mu.Lock()
-			p, ok := s.pending[token]
-			if ok {
-				p.ProbeStatus = probeStatusPassed
-				p.ProbeDetail = fmt.Sprintf("reachable via %s (%dms)", label, res.Latency.Milliseconds())
+			now := time.Now()
+			applied, detail := reloadState.Applied(now)
+			if applied && !now.Before(graceDeadline) {
+				break
 			}
-			s.mu.Unlock()
-			if ok {
-				_ = s.savePending()
-				log.Printf("openwrt-mcp: WAN probe passed for %s via %s (%dms)", shortToken(token), label, res.Latency.Milliseconds())
+			if detail == "" && now.Before(graceDeadline) {
+				detail = "waiting for post-reload grace period"
 			}
-			s.uciMu.Unlock()
-			return
-		}
-		s.mu.Lock()
-		if p, ok := s.pending[token]; ok {
-			p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed (all targets unreachable)", attempt, allowedRetries)
-		}
-		s.mu.Unlock()
-
-		if attempt < allowedRetries {
-			t := time.NewTimer(interval)
+			if detail != "" {
+				s.mu.Lock()
+				if p, ok := s.pending[token]; ok {
+					p.ProbeDetail = detail
+				}
+				s.mu.Unlock()
+			}
+			waitDur := pollStep
+			if applied && now.Before(graceDeadline) {
+				if rem := graceDeadline.Sub(now); rem < waitDur {
+					waitDur = rem
+				}
+			}
+			t := time.NewTimer(waitDur)
 			select {
 			case <-ctx.Done():
 				t.Stop()
@@ -805,16 +746,94 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 			case <-t.C:
 			}
 		}
-	}
 
-	s.mu.Lock()
-	if p, ok := s.pending[token]; ok {
-		p.ProbeStatus = probeStatusFailed
-		p.ProbeDetail = fmt.Sprintf("%d/%d probes failed (all targets unreachable)", allowedRetries, allowedRetries)
+		// Recompute how many probe attempts fit within the remaining rollback window
+		// while preserving probeConfirmReserve. If reload took too long, keep
+		// uci_confirm blocked and let the rollback timer restore the snapshot.
+		allowedRetries := remainingProbeRetries(time.Until(deadline), interval, probeTimeout, retries)
+		if allowedRetries == 0 {
+			s.mu.Lock()
+			if p, ok := s.pending[token]; ok {
+				p.ProbeDetail = "reload finished too late for WAN probe budget; waiting for automatic rollback"
+			}
+			s.mu.Unlock()
+			log.Printf("openwrt-mcp: reload finished too late for WAN probe budget on %s; preserving rollback protection", shortToken(token))
+			<-ctx.Done()
+			return
+		}
+
+		drifted := false
+		for attempt := 1; attempt <= allowedRetries; attempt++ {
+			if ctx.Err() != nil {
+				return
+			}
+			res := s.activeProber().Check(ctx, targets, probeTimeout)
+			if ctx.Err() != nil {
+				return
+			}
+			if res.OK {
+				// Re-verify reload_config state still matches our committed configs right
+				// before marking passed, so a revert/drift during grace or probe can never
+				// allow confirming a stale config.
+				if stillApplied, detail := reloadState.Applied(time.Now()); !stillApplied {
+					s.mu.Lock()
+					if p, ok := s.pending[token]; ok && detail != "" {
+						p.ProbeDetail = detail
+					}
+					s.mu.Unlock()
+					drifted = true
+					break
+				}
+				label := safeProbeTargetLabel(res.Target)
+				s.uciMu.Lock()
+				if ctx.Err() != nil {
+					s.uciMu.Unlock()
+					return
+				}
+				s.mu.Lock()
+				p, ok := s.pending[token]
+				if ok {
+					p.ProbeStatus = probeStatusPassed
+					p.ProbeDetail = fmt.Sprintf("reachable via %s (%dms)", label, res.Latency.Milliseconds())
+				}
+				s.mu.Unlock()
+				if ok {
+					_ = s.savePending()
+					log.Printf("openwrt-mcp: WAN probe passed for %s via %s (%dms)", shortToken(token), label, res.Latency.Milliseconds())
+				}
+				s.uciMu.Unlock()
+				return
+			}
+			s.mu.Lock()
+			if p, ok := s.pending[token]; ok {
+				p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed (all targets unreachable)", attempt, allowedRetries)
+			}
+			s.mu.Unlock()
+
+			if attempt < allowedRetries {
+				t := time.NewTimer(interval)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+		}
+		if drifted {
+			continue
+		}
+
+		s.mu.Lock()
+		if p, ok := s.pending[token]; ok {
+			p.ProbeStatus = probeStatusFailed
+			p.ProbeDetail = fmt.Sprintf("%d/%d probes failed (all targets unreachable)", allowedRetries, allowedRetries)
+		}
+		s.mu.Unlock()
+		log.Printf("openwrt-mcp: WAN connectivity lost for %s after %d attempt(s); triggering early rollback", shortToken(token), allowedRetries)
+		s.rollback(token, "connectivity_lost")
+		return
 	}
-	s.mu.Unlock()
-	log.Printf("openwrt-mcp: WAN connectivity lost for %s after %d attempt(s); triggering early rollback", shortToken(token), allowedRetries)
-	s.rollback(token, "connectivity_lost")
 }
 
 func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, string, error) {
