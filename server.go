@@ -320,6 +320,7 @@ type pendingApply struct {
 
 	timer       *time.Timer
 	probeCancel context.CancelFunc
+	reloadState *ReloadState
 }
 
 func shortToken(tok string) string {
@@ -656,6 +657,7 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	p.Deadline = deadline
 	p.timer = time.AfterFunc(timeout, func() { s.rollback(token, "timeout") })
 	p.probeCancel = watchCancel
+	p.reloadState = reloadState
 	s.mu.Unlock()
 	_ = s.savePending()
 
@@ -772,23 +774,23 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 				return
 			}
 			if res.OK {
-				// Re-verify reload_config state still matches our committed configs right
-				// before marking passed, so a revert/drift during grace or probe can never
-				// allow confirming a stale config.
+				label := safeProbeTargetLabel(res.Target)
+				s.uciMu.Lock()
+				if ctx.Err() != nil {
+					s.uciMu.Unlock()
+					return
+				}
+				// Re-verify reload_config state under uciMu right before marking passed,
+				// so a revert/drift during grace or probe can never allow confirming a stale config.
 				if stillApplied, detail := reloadState.Applied(time.Now()); !stillApplied {
 					s.mu.Lock()
 					if p, ok := s.pending[token]; ok && detail != "" {
 						p.ProbeDetail = detail
 					}
 					s.mu.Unlock()
+					s.uciMu.Unlock()
 					drifted = true
 					break
-				}
-				label := safeProbeTargetLabel(res.Target)
-				s.uciMu.Lock()
-				if ctx.Err() != nil {
-					s.uciMu.Unlock()
-					return
 				}
 				s.mu.Lock()
 				p, ok := s.pending[token]
@@ -865,6 +867,34 @@ func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, 
 	if p.ProbeStatus == probeStatusFailed {
 		s.mu.Unlock()
 		return "", "", fmt.Errorf("cannot confirm: WAN connectivity check failed and rollback is in progress")
+	}
+	probeStatus := p.ProbeStatus
+	rs := p.reloadState
+	s.mu.Unlock()
+
+	// For WAN-verified applies, re-check the live reload_config state under uciMu
+	// BEFORE stopping the rollback timer or deleting the snapshot. If another
+	// process modified/reloaded a target config or config.md5 vanished after the
+	// probe passed, refuse to confirm with stale probe results and keep rollback armed.
+	if probeStatus == probeStatusPassed {
+		if rs == nil {
+			return "", "", fmt.Errorf("cannot confirm: reload_config verification state unavailable; rollback remains armed")
+		}
+		if stillApplied, detail := rs.Applied(time.Now()); !stillApplied {
+			s.mu.Lock()
+			if cur, ok := s.pending[token]; ok && detail != "" {
+				cur.ProbeDetail = detail
+			}
+			s.mu.Unlock()
+			return "", "", fmt.Errorf("cannot confirm: active config reload state no longer matches the WAN-verified change (%s); rollback remains armed", detail)
+		}
+	}
+
+	s.mu.Lock()
+	p, ok = s.pending[token]
+	if !ok {
+		s.mu.Unlock()
+		return "", "", fmt.Errorf("no pending apply with token %q (it may have already rolled back)", token)
 	}
 	if p.timer != nil {
 		p.timer.Stop()

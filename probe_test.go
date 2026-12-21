@@ -131,6 +131,36 @@ func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool) {
 	t.Fatalf("condition not met within %s", timeout)
 }
 
+// waitForRollbackAudit waits until rollback has cleared pending AND recorded
+// the expected transaction audit event in audit.jsonl (avoiding races between
+// delete(s.pending, token) and s.audit.Record inside rollback).
+func waitForRollbackAudit(t *testing.T, s *Server, stateDir, approvalID, substr string, timeout time.Duration) string {
+	t.Helper()
+	var got string
+	waitForCondition(t, timeout, func() bool {
+		s.mu.RLock()
+		pending := len(s.pending)
+		s.mu.RUnlock()
+		if pending != 0 {
+			return false
+		}
+		raw, err := os.ReadFile(filepath.Join(stateDir, "audit.jsonl"))
+		if err != nil {
+			return false
+		}
+		text := string(raw)
+		if approvalID != "" && !strings.Contains(text, approvalID) {
+			return false
+		}
+		if substr != "" && !strings.Contains(text, substr) {
+			return false
+		}
+		got = text
+		return true
+	})
+	return got
+}
+
 func TestProbeConfigParsingAndValidation(t *testing.T) {
 	if err := validateProbeTarget("baidu.com"); err != nil {
 		t.Fatalf("expected bare hostname to be valid: %v", err)
@@ -375,11 +405,7 @@ func TestUCIProbeNeverLeaksTargetSecretsAcrossOutputs(t *testing.T) {
 		t.Fatalf("uci_apply failure-path response leaked secret token:\n%s", applyOut2)
 	}
 
-	waitForCondition(t, 3*time.Second, func() bool {
-		s2.mu.RLock()
-		defer s2.mu.RUnlock()
-		return len(s2.pending) == 0
-	})
+	waitForRollbackAudit(t, s2, stateDir2, "appr-sec-fail", "connectivity_lost", 3*time.Second)
 
 	if strings.Contains(logBuf.String(), secretToken) {
 		t.Fatalf("service log leaked secret token:\n%s", logBuf.String())
@@ -1419,16 +1445,9 @@ func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
 		time.Sleep(600 * time.Millisecond)
 		writeFile(t, md5File, md5HexString(readFile(t, filepath.Join(cfgDir, "network")))+"  /var/run/config.check/network\n")
 
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, stateDir, "appr-shrink", "connectivity_lost", 2*time.Second)
 		if prober.Calls() != 2 {
 			t.Fatalf("expected 1 baseline + 1 shrunk post-reload probe (2 total), got %d", prober.Calls())
-		}
-		if auditRaw, err := os.ReadFile(filepath.Join(stateDir, "audit.jsonl")); err != nil || !strings.Contains(string(auditRaw), "connectivity_lost") {
-			t.Fatalf("expected connectivity_lost early rollback in audit log, got: %s (err=%v)", string(auditRaw), err)
 		}
 	})
 }
@@ -1556,22 +1575,236 @@ func TestUCIProbeOutageTriggersEarlyRollback(t *testing.T) {
 		t.Fatalf("uciApply: %v", err)
 	}
 
-	waitForCondition(t, 2*time.Second, func() bool {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return len(s.pending) == 0
-	})
+	waitForRollbackAudit(t, s, stateDir, "appr-outage", "connectivity_lost", 2*time.Second)
 
 	if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 		t.Fatalf("expected early rollback to restore network, got: %q", got)
 	}
-	auditRaw, err := os.ReadFile(filepath.Join(stateDir, "audit.jsonl"))
-	if err != nil {
-		t.Fatalf("read audit log: %v", err)
-	}
-	if !strings.Contains(string(auditRaw), "connectivity_lost") {
-		t.Fatalf("expected connectivity_lost in audit log, got:\n%s", string(auditRaw))
-	}
+}
+
+func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
+	t.Run("target_config_changes_after_pass_rejects_confirm_and_preserves_snapshot", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 40 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 20 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-postpass-drift", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 1,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok, snap string
+		for k, p := range s.pending {
+			tok = k
+			snap = p.Snapshot
+		}
+		s.mu.RUnlock()
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+
+		// External process modifies & reloads network after WAN probe passed.
+		writeFile(t, filepath.Join(cfgDir, "network"), "external-unverified-network\n")
+		writeFile(t, s.configMD5Path, md5HexString("external-unverified-network\n")+"  /var/run/config.check/network\n")
+
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "no longer matches") {
+			t.Fatalf("expected confirm rejection after post-pass target drift, got: %v", err)
+		}
+		// Snapshot and pending rollback MUST be preserved.
+		if _, statErr := os.Stat(snap); statErr != nil {
+			t.Fatalf("snapshot must be preserved when confirm is rejected: %v", statErr)
+		}
+		s.mu.RLock()
+		_, stillPending := s.pending[tok]
+		s.mu.RUnlock()
+		if !stillPending {
+			t.Fatal("pending apply must remain armed after rejected confirm")
+		}
+
+		// Rollback timer fires and restores original network.
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("expected rollback to restore original network, got: %q", got)
+		}
+	})
+
+	t.Run("config_md5_disappears_after_pass_rejects_confirm_and_preserves_snapshot", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 40 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 20 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-postpass-missing", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 1,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok, snap string
+		for k, p := range s.pending {
+			tok = k
+			snap = p.Snapshot
+		}
+		s.mu.RUnlock()
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+
+		// Remove config.md5 after probe passed.
+		_ = os.Remove(s.configMD5Path)
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "no longer matches") {
+			t.Fatalf("expected confirm rejection when config.md5 disappears after pass, got: %v", err)
+		}
+		if _, statErr := os.Stat(snap); statErr != nil {
+			t.Fatalf("snapshot must be preserved when config.md5 disappears: %v", statErr)
+		}
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("expected rollback to restore original network, got: %q", got)
+		}
+	})
+
+	t.Run("unrelated_config_change_after_pass_still_confirms", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 40 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 20 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-postpass-unrelated", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 60,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok string
+		for k := range s.pending {
+			tok = k
+		}
+		s.mu.RUnlock()
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+
+		// Update ONLY unrelated system entry in config.md5; target network digest stays intact.
+		netMD5 := md5HexString(readFile(t, filepath.Join(cfgDir, "network")))
+		writeFile(t, s.configMD5Path,
+			netMD5+"  /var/run/config.check/network\n"+
+				md5HexString("unrelated-system-change\n")+"  /var/run/config.check/system\n")
+
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err != nil {
+			t.Fatalf("unrelated config.md5 change should not block confirm: %v", err)
+		}
+	})
+
+	t.Run("offline_skipped_and_probe_disabled_unaffected_by_config_md5", func(t *testing.T) {
+		withFastProbeFloor(t)
+
+		// 1. Baseline offline (skipped_offline): removing config.md5 must NOT block confirm.
+		sOff, _, cfgDirOff := newProbeTestServer(t, &sequenceProber{results: []ProbeResult{{OK: false, Err: "offline"}}}, "\toption rollback_probe '1'\n")
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDirOff, logFile, "", "", false)
+		if _, _, err := sOff.uciApply(context.Background(), "ops", "appr-off-nomd5", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "pppoe"}},
+			Timeout: 60,
+		}); err != nil {
+			t.Fatalf("offline uciApply: %v", err)
+		}
+		_ = os.Remove(sOff.configMD5Path)
+		sOff.mu.RLock()
+		var tokOff string
+		for k := range sOff.pending {
+			tokOff = k
+		}
+		sOff.mu.RUnlock()
+		if _, _, err := sOff.uciConfirm(context.Background(), "ops", tokOff); err != nil {
+			t.Fatalf("offline skipped confirm should succeed without config.md5: %v", err)
+		}
+
+		// 2. Probe disabled: removing config.md5 must NOT block confirm.
+		sDis, _, cfgDirDis := newProbeTestServer(t, &sequenceProber{results: []ProbeResult{{OK: false, Err: "unused"}}}, "\toption rollback_probe '0'\n")
+		installFakeUCIBin(t, cfgDirDis, logFile, "", "", false)
+		if _, _, err := sDis.uciApply(context.Background(), "ops", "appr-dis-nomd5", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 60,
+		}); err != nil {
+			t.Fatalf("disabled uciApply: %v", err)
+		}
+		_ = os.Remove(sDis.configMD5Path)
+		sDis.mu.RLock()
+		var tokDis string
+		for k := range sDis.pending {
+			tokDis = k
+		}
+		sDis.mu.RUnlock()
+		if _, _, err := sDis.uciConfirm(context.Background(), "ops", tokDis); err != nil {
+			t.Fatalf("probe-disabled confirm should succeed without config.md5: %v", err)
+		}
+	})
 }
 
 func TestUCIProbeTransientFailureThenRecoverDoesNotRollback(t *testing.T) {
