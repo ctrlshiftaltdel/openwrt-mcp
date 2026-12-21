@@ -27,6 +27,9 @@ cmd="$1"
 shift
 case "$cmd" in
   changes)
+    for f in "$CFGDIR"/.staged_*; do
+      [ -f "$f" ] && cat "$f"
+    done
     exit 0
     ;;
   set)

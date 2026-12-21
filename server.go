@@ -409,6 +409,21 @@ func uciArgv(c UCIChange) []string {
 	}
 }
 
+func checkNoUncommittedUCI(ctx context.Context) error {
+	out, err := run(ctx, defaultCmdTimeout, "uci", "changes")
+	if err != nil {
+		return fmt.Errorf("refusing to apply: failed to check uncommitted UCI changes: %w", err)
+	}
+	if strings.TrimSpace(out) != "" {
+		cfgs := uciChangeConfigs(out)
+		if len(cfgs) > 0 {
+			return fmt.Errorf("refusing to apply: uncommitted UCI changes already exist in: %s", strings.Join(cfgs, ", "))
+		}
+		return fmt.Errorf("refusing to apply: uncommitted UCI changes already exist")
+	}
+	return nil
+}
+
 func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uciApplyIn) (string, string, error) {
 	if len(in.Changes) == 0 {
 		return "", "", fmt.Errorf("changes must not be empty")
@@ -433,12 +448,8 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	// Refuse to start on top of somebody else's uncommitted edits -- committing those
 	// as a side effect would apply changes nobody asked us for. Never echo raw values
 	// (which may contain wireless PSKs or passwords); report only affected config names.
-	if out, err := run(ctx, defaultCmdTimeout, "uci", "changes"); err == nil && strings.TrimSpace(out) != "" {
-		cfgs := uciChangeConfigs(out)
-		if len(cfgs) > 0 {
-			return "", "", fmt.Errorf("refusing to apply: uncommitted UCI changes already exist in: %s", strings.Join(cfgs, ", "))
-		}
-		return "", "", fmt.Errorf("refusing to apply: uncommitted UCI changes already exist")
+	if err := checkNoUncommittedUCI(ctx); err != nil {
+		return "", "", err
 	}
 
 	// Work out which configs are affected before snapshotting: the snapshot covers only
@@ -460,22 +471,37 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	}
 	sort.Strings(names)
 
-	// Baseline WAN connectivity probe BEFORE committing: only arm outage auto-rollback
-	// when the router was actually online before this change, so offline troubleshooting
-	// via MCP is never deadlocked.
+	// Validate the WAN probe schedule BEFORE running any probes or mutating UCI state,
+	// so an overly short rollback timeout is rejected upfront rather than compressing
+	// grace below OpenWrt's 2s async reload_config delay.
 	probeCfg := s.cfg().RollbackProbe
 	probeStatus := probeStatusDisabled
 	probeDetail := ""
 	armProbeWatchdog := false
+	var probeGrace, probeInterval, probeTimeout time.Duration
+	var probeRetries int
 	if probeCfg.MatchesConfigs(names) {
-		base := s.activeProber().Check(ctx, probeCfg.Targets, probeCfg.Timeout)
+		var err error
+		probeGrace, probeInterval, probeTimeout, probeRetries, err = planProbeSchedule(probeCfg, timeout)
+		if err != nil {
+			return "", "", err
+		}
+		// Baseline WAN connectivity probe BEFORE committing: only arm outage auto-rollback
+		// when the router was actually online before this change, so offline troubleshooting
+		// via MCP is never deadlocked.
+		base := s.activeProber().Check(ctx, probeCfg.Targets, probeTimeout)
 		if base.OK {
 			probeStatus = probeStatusChecking
-			probeDetail = fmt.Sprintf("baseline ok via %s (%dms); verifying after reload", base.Target, base.Latency.Milliseconds())
+			probeDetail = fmt.Sprintf("baseline ok via %s (%dms); verifying after reload", safeProbeTargetLabel(base.Target), base.Latency.Milliseconds())
 			armProbeWatchdog = true
 		} else {
 			probeStatus = probeStatusSkippedOffline
 			probeDetail = "WAN was already offline before apply; skipped outage rollback"
+		}
+		// Re-check `uci changes` AFTER the baseline probe finishes so external edits
+		// staged while probing are never committed or reverted as a side effect.
+		if err := checkNoUncommittedUCI(ctx); err != nil {
+			return "", "", err
 		}
 	}
 
@@ -538,7 +564,10 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 		if out, err := run(ctx, defaultCmdTimeout, "uci", "commit", c); err != nil {
 			restoreErr := s.restoreSnapshot(ctx, snapshot, names)
 			if restoreErr != nil {
+				s.mu.Lock()
+				p.RollbackFailed = true
 				p.LastError = fmt.Sprintf("commit %s failed (%v) and restore failed (%v)", c, err, restoreErr)
+				s.mu.Unlock()
 				_ = s.savePending()
 				log.Printf("openwrt-mcp: CRITICAL: %s; snapshot preserved at %s", p.LastError, snapshot)
 				return "", "", fmt.Errorf("commit %s failed: %w\n%s\nCRITICAL: automatic restore also failed (%v); snapshot preserved at %s",
@@ -551,10 +580,29 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 			return "", "", fmt.Errorf("commit %s failed (all configs restored): %w\n%s", c, err, out)
 		}
 	}
-	reloadOut, _ := run(ctx, defaultCmdTimeout, "ubus", "call", "uci", "reload_config", "{}")
+	reloadOut, reloadErr := run(ctx, defaultCmdTimeout, "ubus", "call", "uci", "reload_config", "{}")
+	if reloadErr != nil {
+		restoreErr := s.restoreSnapshot(ctx, snapshot, names)
+		if restoreErr != nil {
+			s.mu.Lock()
+			p.RollbackFailed = true
+			p.ProbeStatus = probeStatusFailed
+			p.LastError = fmt.Sprintf("reload_config failed (%v) and restore failed (%v)", reloadErr, restoreErr)
+			s.mu.Unlock()
+			_ = s.savePending()
+			log.Printf("openwrt-mcp: CRITICAL: %s; snapshot preserved at %s", p.LastError, snapshot)
+			return "", "", fmt.Errorf("reload_config failed: %w\n%s\nCRITICAL: automatic restore also failed (%v); snapshot preserved at %s",
+				reloadErr, reloadOut, restoreErr, snapshot)
+		}
+		s.mu.Lock()
+		delete(s.pending, token)
+		s.mu.Unlock()
+		_ = s.savePending()
+		return "", "", fmt.Errorf("reload_config failed (all configs restored): %w\n%s", reloadErr, reloadOut)
+	}
 
-	// Arm the rollback timer AFTER commit succeeds, so approval wait time and commit time
-	// never eat into the confirmation window.
+	// Arm the rollback timer AFTER commit and reload_config succeed, so approval wait
+	// time and commit time never eat into the confirmation window.
 	var watchCtx context.Context
 	var watchCancel context.CancelFunc
 	if armProbeWatchdog {
@@ -569,12 +617,11 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 
 	probeNotice := ""
 	if armProbeWatchdog {
-		grace, interval, retries := effectiveProbeSchedule(probeCfg, timeout)
-		go s.runProbeWatchdog(watchCtx, token, probeCfg, grace, interval, retries)
+		go s.runProbeWatchdog(watchCtx, token, probeCfg.Targets, probeGrace, probeInterval, probeTimeout, probeRetries)
 		probeNotice = fmt.Sprintf(
-			"WAN GUARD ACTIVE: checking %s after %s grace (%d attempt(s), %s interval).\n"+
+			"WAN GUARD ACTIVE: checking %s after %s grace (%d attempt(s), %s timeout, %s interval).\n"+
 				"uci_confirm will be accepted once connectivity passes, or rollback triggers automatically on outage.\n\n",
-			strings.Join(probeCfg.Targets, ", "), grace, retries, interval,
+			strings.Join(safeProbeTargetLabels(probeCfg.Targets), ", "), probeGrace, probeRetries, probeTimeout, probeInterval,
 		)
 	} else if probeStatus == probeStatusSkippedOffline {
 		probeNotice = "WAN GUARD SKIPPED: router was already offline before apply (dead-man's timer still active).\n\n"
@@ -599,7 +646,7 @@ func (s *Server) activeProber() Prober {
 	return defaultProber{}
 }
 
-func (s *Server) runProbeWatchdog(ctx context.Context, token string, cfg ProbeConfig, grace, interval time.Duration, retries int) {
+func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []string, grace, interval, probeTimeout time.Duration, retries int) {
 	if grace > 0 {
 		t := time.NewTimer(grace)
 		select {
@@ -610,16 +657,16 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, cfg ProbeCo
 		}
 	}
 
-	var lastErr string
 	for attempt := 1; attempt <= retries; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
-		res := s.activeProber().Check(ctx, cfg.Targets, cfg.Timeout)
+		res := s.activeProber().Check(ctx, targets, probeTimeout)
 		if ctx.Err() != nil {
 			return
 		}
 		if res.OK {
+			label := safeProbeTargetLabel(res.Target)
 			s.uciMu.Lock()
 			if ctx.Err() != nil {
 				s.uciMu.Unlock()
@@ -629,20 +676,19 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, cfg ProbeCo
 			p, ok := s.pending[token]
 			if ok {
 				p.ProbeStatus = probeStatusPassed
-				p.ProbeDetail = fmt.Sprintf("reachable via %s (%dms)", res.Target, res.Latency.Milliseconds())
+				p.ProbeDetail = fmt.Sprintf("reachable via %s (%dms)", label, res.Latency.Milliseconds())
 			}
 			s.mu.Unlock()
 			if ok {
 				_ = s.savePending()
-				log.Printf("openwrt-mcp: WAN probe passed for %s via %s (%dms)", shortToken(token), res.Target, res.Latency.Milliseconds())
+				log.Printf("openwrt-mcp: WAN probe passed for %s via %s (%dms)", shortToken(token), label, res.Latency.Milliseconds())
 			}
 			s.uciMu.Unlock()
 			return
 		}
-		lastErr = res.Err
 		s.mu.Lock()
 		if p, ok := s.pending[token]; ok {
-			p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed: %s", attempt, retries, lastErr)
+			p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed (all targets unreachable)", attempt, retries)
 		}
 		s.mu.Unlock()
 
@@ -660,7 +706,7 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, cfg ProbeCo
 	s.mu.Lock()
 	if p, ok := s.pending[token]; ok {
 		p.ProbeStatus = probeStatusFailed
-		p.ProbeDetail = fmt.Sprintf("%d/%d probes failed: %s", retries, retries, lastErr)
+		p.ProbeDetail = fmt.Sprintf("%d/%d probes failed (all targets unreachable)", retries, retries)
 	}
 	s.mu.Unlock()
 	log.Printf("openwrt-mcp: WAN connectivity lost for %s after %d attempt(s); triggering early rollback", shortToken(token), retries)

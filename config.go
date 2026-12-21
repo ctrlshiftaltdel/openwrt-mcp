@@ -288,7 +288,7 @@ func parseProbeSection(s uciSection, p *ProbeConfig) {
 		p.Configs = rawConfigs
 	}
 	if v := s.Options["rollback_probe_grace"]; v != "" {
-		if d, ok := parseClampedSeconds(v, 0, maxRollbackProbeGrace); ok {
+		if d, ok := parseClampedSeconds(v, minRollbackProbeGrace, maxRollbackProbeGrace); ok {
 			p.Grace = d
 		}
 	}
