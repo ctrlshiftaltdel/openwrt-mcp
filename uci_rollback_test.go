@@ -86,7 +86,7 @@ func newTestUCIServer(t *testing.T) (*Server, string, string) {
 	stateDir := t.TempDir()
 	cfgDir := t.TempDir()
 	cfgFile := filepath.Join(stateDir, "openwrt-mcp.cfg")
-	writeFile(t, cfgFile, "config server\n\toption audit '"+filepath.Join(stateDir, "audit.jsonl")+"'\n")
+	writeFile(t, cfgFile, "config server\n\toption audit '"+filepath.Join(stateDir, "audit.jsonl")+"'\n\toption rollback_probe '0'\n")
 	writeFile(t, filepath.Join(cfgDir, "network"), "original-network\n")
 	writeFile(t, filepath.Join(cfgDir, "dhcp"), "original-dhcp\n")
 	s, err := NewServer(cfgFile, stateDir)

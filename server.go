@@ -26,6 +26,7 @@ type Server struct {
 	audit        *Auditor
 	mfa          *MFAStore
 	tokens       *TokenStore
+	prober       Prober
 	sem          chan struct{}
 
 	uciMu       sync.Mutex // serialises uciApply, uciConfirm, and rollback
@@ -85,13 +86,19 @@ func NewServer(configPath, statePath string) (*Server, error) {
 	if maxConc <= 0 {
 		maxConc = defaultMaxConcurrent
 	}
+	var cfgTime time.Time
+	if st, err := os.Stat(configPath); err == nil {
+		cfgTime = st.ModTime()
+	}
 	s := &Server{
 		configPath:   configPath,
 		statePath:    statePath,
 		uciConfigDir: "/etc/config",
 		mfa:          mfa,
 		config:       cfg,
+		cfgTime:      cfgTime,
 		tokens:       tokens,
+		prober:       defaultProber{},
 		sem:          make(chan struct{}, maxConc),
 		audit:        NewAuditorWithGenerations(cfg.AuditPath, cfg.AuditMaxMB, cfg.AuditGenerations),
 		servers:      map[string]*mcp.Server{},
@@ -304,10 +311,13 @@ type pendingApply struct {
 	CreatedAt      time.Time `json:"created_at,omitempty"`
 	Deadline       time.Time `json:"deadline"`
 	Configs        []string  `json:"configs"`
+	ProbeStatus    string    `json:"probe_status,omitempty"`
+	ProbeDetail    string    `json:"probe_detail,omitempty"`
 	LastError      string    `json:"last_error,omitempty"`
 	RollbackFailed bool      `json:"rollback_failed,omitempty"`
 
-	timer *time.Timer
+	timer       *time.Timer
+	probeCancel context.CancelFunc
 }
 
 func shortToken(tok string) string {
@@ -450,6 +460,25 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	}
 	sort.Strings(names)
 
+	// Baseline WAN connectivity probe BEFORE committing: only arm outage auto-rollback
+	// when the router was actually online before this change, so offline troubleshooting
+	// via MCP is never deadlocked.
+	probeCfg := s.cfg().RollbackProbe
+	probeStatus := probeStatusDisabled
+	probeDetail := ""
+	armProbeWatchdog := false
+	if probeCfg.MatchesConfigs(names) {
+		base := s.activeProber().Check(ctx, probeCfg.Targets, probeCfg.Timeout)
+		if base.OK {
+			probeStatus = probeStatusChecking
+			probeDetail = fmt.Sprintf("baseline ok via %s (%dms); verifying after reload", base.Target, base.Latency.Milliseconds())
+			armProbeWatchdog = true
+		} else {
+			probeStatus = probeStatusSkippedOffline
+			probeDetail = "WAN was already offline before apply; skipped outage rollback"
+		}
+	}
+
 	if err := os.MkdirAll(s.snapshotDir(), 0o700); err != nil {
 		return "", "", fmt.Errorf("create snapshot dir: %w", err)
 	}
@@ -479,13 +508,15 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 	// still rolls back all affected configs on restart/reboot.
 	now := time.Now()
 	p := &pendingApply{
-		Token:      token,
-		Client:     client,
-		ApprovalID: approvalID,
-		Snapshot:   snapshot,
-		CreatedAt:  now.UTC(),
-		Deadline:   now.Add(timeout),
-		Configs:    names,
+		Token:       token,
+		Client:      client,
+		ApprovalID:  approvalID,
+		Snapshot:    snapshot,
+		CreatedAt:   now.UTC(),
+		Deadline:    now.Add(timeout),
+		Configs:     names,
+		ProbeStatus: probeStatus,
+		ProbeDetail: probeDetail,
 	}
 	s.mu.Lock()
 	s.pending[token] = p
@@ -524,20 +555,116 @@ func (s *Server) uciApply(ctx context.Context, client, approvalID string, in uci
 
 	// Arm the rollback timer AFTER commit succeeds, so approval wait time and commit time
 	// never eat into the confirmation window.
+	var watchCtx context.Context
+	var watchCancel context.CancelFunc
+	if armProbeWatchdog {
+		watchCtx, watchCancel = context.WithCancel(context.Background())
+	}
 	s.mu.Lock()
 	p.Deadline = time.Now().Add(timeout)
 	p.timer = time.AfterFunc(timeout, func() { s.rollback(token, "timeout") })
+	p.probeCancel = watchCancel
 	s.mu.Unlock()
 	_ = s.savePending()
 
+	probeNotice := ""
+	if armProbeWatchdog {
+		grace, interval, retries := effectiveProbeSchedule(probeCfg, timeout)
+		go s.runProbeWatchdog(watchCtx, token, probeCfg, grace, interval, retries)
+		probeNotice = fmt.Sprintf(
+			"WAN GUARD ACTIVE: checking %s after %s grace (%d attempt(s), %s interval).\n"+
+				"uci_confirm will be accepted once connectivity passes, or rollback triggers automatically on outage.\n\n",
+			strings.Join(probeCfg.Targets, ", "), grace, retries, interval,
+		)
+	} else if probeStatus == probeStatusSkippedOffline {
+		probeNotice = "WAN GUARD SKIPPED: router was already offline before apply (dead-man's timer still active).\n\n"
+	}
+
 	return fmt.Sprintf(
 		"Applied %d change(s) to %s and reloaded.\n\n"+
+			"%s"+
 			"ROLLBACK ARMED: this reverts automatically at %s (in %s) unless you call\n"+
 			"  uci_confirm {\"token\": \"%s\"}\n\n"+
 			"Verify the router is still reachable and behaving BEFORE confirming.\n%s",
 		len(in.Changes), strings.Join(names, ", "),
+		probeNotice,
 		p.Deadline.Format(time.RFC3339), timeout, token, reloadOut,
 	), fmt.Sprintf("applied %d change(s), rollback armed %s", len(in.Changes), timeout), nil
+}
+
+func (s *Server) activeProber() Prober {
+	if s.prober != nil {
+		return s.prober
+	}
+	return defaultProber{}
+}
+
+func (s *Server) runProbeWatchdog(ctx context.Context, token string, cfg ProbeConfig, grace, interval time.Duration, retries int) {
+	if grace > 0 {
+		t := time.NewTimer(grace)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+
+	var lastErr string
+	for attempt := 1; attempt <= retries; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		res := s.activeProber().Check(ctx, cfg.Targets, cfg.Timeout)
+		if ctx.Err() != nil {
+			return
+		}
+		if res.OK {
+			s.uciMu.Lock()
+			if ctx.Err() != nil {
+				s.uciMu.Unlock()
+				return
+			}
+			s.mu.Lock()
+			p, ok := s.pending[token]
+			if ok {
+				p.ProbeStatus = probeStatusPassed
+				p.ProbeDetail = fmt.Sprintf("reachable via %s (%dms)", res.Target, res.Latency.Milliseconds())
+			}
+			s.mu.Unlock()
+			if ok {
+				_ = s.savePending()
+				log.Printf("openwrt-mcp: WAN probe passed for %s via %s (%dms)", shortToken(token), res.Target, res.Latency.Milliseconds())
+			}
+			s.uciMu.Unlock()
+			return
+		}
+		lastErr = res.Err
+		s.mu.Lock()
+		if p, ok := s.pending[token]; ok {
+			p.ProbeDetail = fmt.Sprintf("attempt %d/%d failed: %s", attempt, retries, lastErr)
+		}
+		s.mu.Unlock()
+
+		if attempt < retries {
+			t := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+	}
+
+	s.mu.Lock()
+	if p, ok := s.pending[token]; ok {
+		p.ProbeStatus = probeStatusFailed
+		p.ProbeDetail = fmt.Sprintf("%d/%d probes failed: %s", retries, retries, lastErr)
+	}
+	s.mu.Unlock()
+	log.Printf("openwrt-mcp: WAN connectivity lost for %s after %d attempt(s); triggering early rollback", shortToken(token), retries)
+	s.rollback(token, "connectivity_lost")
 }
 
 func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, string, error) {
@@ -558,8 +685,23 @@ func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, 
 		s.mu.Unlock()
 		return "", "", fmt.Errorf("denied: token %q belongs to client %q, not %q", token, p.Client, client)
 	}
+	if p.ProbeStatus == probeStatusChecking {
+		detail := p.ProbeDetail
+		s.mu.Unlock()
+		if detail != "" {
+			return "", "", fmt.Errorf("WAN connectivity verification is still in progress (%s); wait a few seconds and retry uci_confirm", detail)
+		}
+		return "", "", fmt.Errorf("WAN connectivity verification is still in progress; wait a few seconds and retry uci_confirm")
+	}
+	if p.ProbeStatus == probeStatusFailed {
+		s.mu.Unlock()
+		return "", "", fmt.Errorf("cannot confirm: WAN connectivity check failed and rollback is in progress")
+	}
 	if p.timer != nil {
 		p.timer.Stop()
+	}
+	if p.probeCancel != nil {
+		p.probeCancel()
 	}
 	delete(s.pending, token)
 	s.mu.Unlock()
@@ -578,9 +720,17 @@ func (s *Server) rollback(token, reason string) {
 		s.uciMu.Unlock()
 	}()
 
-	s.mu.RLock()
+	s.mu.Lock()
 	p, ok := s.pending[token]
-	s.mu.RUnlock()
+	if ok {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		if p.probeCancel != nil {
+			p.probeCancel()
+		}
+	}
+	s.mu.Unlock()
 	if !ok {
 		return
 	}

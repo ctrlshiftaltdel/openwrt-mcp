@@ -140,6 +140,7 @@ type Config struct {
 	AutoUpdate       bool
 	UpdateInterval   time.Duration
 	UpdateRepo       string
+	RollbackProbe    ProbeConfig
 	Policies         []*Policy
 }
 
@@ -170,6 +171,7 @@ func LoadConfig(configPath string) (*Config, error) {
 		AutoUpdate:       defaultAutoUpdate,
 		UpdateInterval:   defaultUpdateInterval,
 		UpdateRepo:       defaultUpdateRepo,
+		RollbackProbe:    defaultProbeConfig(),
 	}
 	f, err := os.Open(configPath)
 	if err != nil {
@@ -240,6 +242,7 @@ func LoadConfig(configPath string) (*Config, error) {
 					c.UpdateRepo = v
 				}
 			}
+			parseProbeSection(s, &c.RollbackProbe)
 		case "policy":
 			p, err := policyFromSection(s)
 			if err != nil {
@@ -249,6 +252,76 @@ func LoadConfig(configPath string) (*Config, error) {
 		}
 	}
 	return c, nil
+}
+
+func parseProbeSection(s uciSection, p *ProbeConfig) {
+	if v, ok := s.Options["rollback_probe"]; ok && v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "0", "false", "off", "no":
+			p.Enabled = false
+		case "1", "true", "on", "yes":
+			p.Enabled = true
+		}
+	}
+	var rawTargets []string
+	rawTargets = append(rawTargets, s.Lists["rollback_probe_targets"]...)
+	if v := s.Options["rollback_probe_targets"]; v != "" {
+		rawTargets = append(rawTargets, strings.Fields(v)...)
+	}
+	if len(rawTargets) > 0 {
+		var valid []string
+		for _, t := range rawTargets {
+			if validateProbeTarget(t) == nil {
+				valid = append(valid, strings.TrimSpace(t))
+			}
+		}
+		if len(valid) > 0 {
+			p.Targets = valid
+		}
+	}
+	var rawConfigs []string
+	rawConfigs = append(rawConfigs, s.Lists["rollback_probe_configs"]...)
+	if v := s.Options["rollback_probe_configs"]; v != "" {
+		rawConfigs = append(rawConfigs, strings.Fields(v)...)
+	}
+	if len(rawConfigs) > 0 {
+		p.Configs = rawConfigs
+	}
+	if v := s.Options["rollback_probe_grace"]; v != "" {
+		if d, ok := parseClampedSeconds(v, 0, maxRollbackProbeGrace); ok {
+			p.Grace = d
+		}
+	}
+	if v := s.Options["rollback_probe_interval"]; v != "" {
+		if d, ok := parseClampedSeconds(v, minRollbackProbeInterval, maxRollbackProbeInterval); ok {
+			p.Interval = d
+		}
+	}
+	if v := s.Options["rollback_probe_timeout"]; v != "" {
+		if d, ok := parseClampedSeconds(v, minRollbackProbeTimeout, maxRollbackProbeTimeout); ok {
+			p.Timeout = d
+		}
+	}
+	if v, err := strconv.Atoi(s.Options["rollback_probe_retries"]); err == nil &&
+		v >= minRollbackProbeRetries && v <= maxRollbackProbeRetries {
+		p.Retries = v
+	}
+}
+
+func parseClampedSeconds(raw string, minD, maxD time.Duration) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	var d time.Duration
+	if sec, err := strconv.Atoi(raw); err == nil {
+		d = time.Duration(sec) * time.Second
+	} else if parsed, err := time.ParseDuration(raw); err == nil {
+		d = parsed
+	} else {
+		return 0, false
+	}
+	if d < minD || d > maxD {
+		return 0, false
+	}
+	return d, true
 }
 
 // parseUpdateInterval accepts integer days (e.g. "7") or duration strings (e.g. "7d", "24h").

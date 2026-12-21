@@ -17,6 +17,19 @@ config server
 	option auto_update '1'
 	option update_interval '7d'
 	option update_repo 'ctrlshiftaltdel/openwrt-mcp'
+	# WAN connectivity guard for uci_apply (baseline comparison + early rollback on outage).
+	option rollback_probe '1'
+	list rollback_probe_targets 'baidu.com'
+	list rollback_probe_targets 'qq.com'
+	list rollback_probe_targets 'douyin.com'
+	list rollback_probe_configs 'network'
+	list rollback_probe_configs 'firewall'
+	list rollback_probe_configs 'dhcp'
+	list rollback_probe_configs 'wireless'
+	option rollback_probe_grace '15'
+	option rollback_probe_interval '5'
+	option rollback_probe_timeout '3'
+	option rollback_probe_retries '3'
 
 # No policies by default: every gated tool is denied until you grant it.
 # ubus_list is the one exception -- introspection is always permitted, so an agent
