@@ -780,9 +780,10 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 					s.uciMu.Unlock()
 					return
 				}
-				// Re-verify reload_config state under uciMu right before marking passed,
-				// so a revert/drift during grace or probe can never allow confirming a stale config.
-				if stillApplied, detail := reloadState.Applied(time.Now()); !stillApplied {
+				// Re-verify both reload_config state and live committed UCI digests under uciMu
+				// right before marking passed, so an external commit or revert during grace/probe
+				// can never allow confirming a stale or unverified config.
+				if stillApplied, detail := reloadState.VerifyLiveMatches(ctx, time.Now(), deadline); !stillApplied {
 					s.mu.Lock()
 					if p, ok := s.pending[token]; ok && detail != "" {
 						p.ProbeDetail = detail
@@ -823,6 +824,13 @@ func (s *Server) runProbeWatchdog(ctx context.Context, token string, targets []s
 			}
 		}
 		if drifted {
+			t := time.NewTimer(pollStep)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
 			continue
 		}
 
@@ -870,17 +878,19 @@ func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, 
 	}
 	probeStatus := p.ProbeStatus
 	rs := p.reloadState
+	deadline := p.Deadline
 	s.mu.Unlock()
 
-	// For WAN-verified applies, re-check the live reload_config state under uciMu
-	// BEFORE stopping the rollback timer or deleting the snapshot. If another
-	// process modified/reloaded a target config or config.md5 vanished after the
-	// probe passed, refuse to confirm with stale probe results and keep rollback armed.
+	// For WAN-verified applies, re-check both /var/run/config.md5 and the live
+	// committed `uci show` digests under uciMu BEFORE stopping the rollback timer
+	// or deleting the snapshot. If another process committed or reloaded a target
+	// config (or config.md5 vanished) after the probe passed, refuse to confirm
+	// with stale probe results and keep rollback armed.
 	if probeStatus == probeStatusPassed {
 		if rs == nil {
 			return "", "", fmt.Errorf("cannot confirm: reload_config verification state unavailable; rollback remains armed")
 		}
-		if stillApplied, detail := rs.Applied(time.Now()); !stillApplied {
+		if stillApplied, detail := rs.VerifyLiveMatches(ctx, time.Now(), deadline); !stillApplied {
 			s.mu.Lock()
 			if cur, ok := s.pending[token]; ok && detail != "" {
 				cur.ProbeDetail = detail

@@ -1805,6 +1805,111 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 			t.Fatalf("probe-disabled confirm should succeed without config.md5: %v", err)
 		}
 	})
+
+	t.Run("target_committed_without_reload_rejects_confirm_and_preserves_snapshot", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 40 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 20 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-postpass-diskcommit", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 1,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok, snap string
+		for k, p := range s.pending {
+			tok = k
+			snap = p.Snapshot
+		}
+		s.mu.RUnlock()
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+
+		// External process commits a new network config to disk WITHOUT running
+		// reload_config, so /var/run/config.md5 still holds the old WAN-verified MD5.
+		writeFile(t, filepath.Join(cfgDir, "network"), "external-committed-without-reload\n")
+
+		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "no longer matches") || !strings.Contains(err.Error(), "changed after WAN verification") {
+			t.Fatalf("expected confirm rejection when on-disk config changed without reload, got: %v", err)
+		}
+		// Snapshot and pending rollback MUST be preserved.
+		if _, statErr := os.Stat(snap); statErr != nil {
+			t.Fatalf("snapshot must be preserved when confirm is rejected: %v", statErr)
+		}
+		s.mu.RLock()
+		_, stillPending := s.pending[tok]
+		s.mu.RUnlock()
+		if !stillPending {
+			t.Fatal("pending apply must remain armed after rejected confirm")
+		}
+
+		// Rollback timer fires and restores original network.
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("expected rollback to restore original network, got: %q", got)
+		}
+	})
+
+	t.Run("verify_live_matches_bounded_by_remaining_deadline", func(t *testing.T) {
+		withFastProbeFloor(t)
+		reloadSettleDelay = 0
+		md5File := filepath.Join(t.TempDir(), "config.md5")
+		expected := md5HexString("network.wan.proto='dhcp'\n")
+		writeFile(t, md5File, expected+"  /var/run/config.check/network\n")
+		rs := &ReloadState{
+			MD5FilePath:  md5File,
+			ExpectedMD5s: map[string]string{"network": expected},
+		}
+
+		// Expired deadline must fail immediately without running uci show.
+		now := time.Now()
+		if ok, detail := rs.VerifyLiveMatches(context.Background(), now, now); ok || !strings.Contains(detail, "expired") {
+			t.Fatalf("expected expired deadline rejection, got ok=%v detail=%q", ok, detail)
+		}
+
+		// Slow `uci show` must be canceled by the remaining confirmation window.
+		binDir := t.TempDir()
+		slowUCI := "#!/bin/sh\nsleep 5\n"
+		if err := os.WriteFile(filepath.Join(binDir, "uci"), []byte(slowUCI), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		started := time.Now()
+		ok, detail := rs.VerifyLiveMatches(context.Background(), started, started.Add(150*time.Millisecond))
+		elapsed := time.Since(started)
+		if ok || !strings.Contains(detail, "unable to verify committed config network") {
+			t.Fatalf("expected timeout failure from slow uci show, got ok=%v detail=%q", ok, detail)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("VerifyLiveMatches blocked for %s instead of bounding to remaining deadline", elapsed)
+		}
+	})
 }
 
 func TestUCIProbeTransientFailureThenRecoverDoesNotRollback(t *testing.T) {

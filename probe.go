@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -550,6 +551,43 @@ func (rs *ReloadState) Applied(now time.Time) (bool, string) {
 	}
 	if reloadSettleDelay > 0 && now.Sub(rs.md5MatchedAt) < reloadSettleDelay {
 		return false, "waiting for reloaded services to settle"
+	}
+	return true, ""
+}
+
+// VerifyLiveMatches checks both /var/run/config.md5 (via Applied) and the live
+// committed `uci show <name>` digest for every tracked config against ExpectedMD5s.
+// This closes the window where an external process commits a target config to disk
+// after WAN verification passed before reload_config updates /var/run/config.md5.
+// The command context is bounded by the remaining confirmation window (capped at
+// defaultCmdTimeout) so a slow `uci show` while holding uciMu cannot delay rollback.
+func (rs *ReloadState) VerifyLiveMatches(ctx context.Context, now, deadline time.Time) (bool, string) {
+	if applied, detail := rs.Applied(now); !applied {
+		return false, detail
+	}
+	rem := deadline.Sub(now)
+	if rem <= 0 {
+		return false, "rollback confirmation window expired"
+	}
+	if rem > defaultCmdTimeout {
+		rem = defaultCmdTimeout
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, rem)
+	defer cancel()
+
+	names := make([]string, 0, len(rs.ExpectedMD5s))
+	for name := range rs.ExpectedMD5s {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		got, err := uciShowMD5Hex(checkCtx, name)
+		if err != nil {
+			return false, fmt.Sprintf("unable to verify committed config %s", name)
+		}
+		if got != rs.ExpectedMD5s[name] {
+			return false, fmt.Sprintf("committed config %s changed after WAN verification", name)
+		}
 	}
 	return true, ""
 }
