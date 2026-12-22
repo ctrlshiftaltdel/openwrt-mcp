@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.7.0
+
+新增混合式外网连通性探测自动回滚保护（PR #2）、GitHub 自动更新器与可选私有局域网监听支持。
+
+### Added
+
+- **混合式外网连通性探测与自动回滚（PR #2）**：
+  - 在 `uci_apply` 修改受保护网络配置（默认 `network`、`firewall`、`dhcp`、`wireless`）时，先执行基线外网探测（默认并行 TCP 443 探测 `baidu.com`、`qq.com`、`douyin.com`，支持自定义 TCP / HTTP(S) 目标），仅在基线在线时启用断网自动回滚，基线已离线时降级为 `skipped_offline` 以便通过 MCP 排障修复。
+  - 与 OpenWrt 异步 `/sbin/reload_config` 机制联动：提交前校验 `/var/run/config.md5` 基线完整性，提交后校验受影响配置在 `config.md5` 中完成刷新并度过 procd 触发稳定期，且与宽限期（生产下限 5s）并行等待、按剩余确认窗口动态收口探测次数。
+  - 在看门狗标记 `passed` 与 `uci_confirm` 停表删快照前，同时复验 `/var/run/config.md5` 与实时 `uci show <name>` 摘要（有界 `WaitDelay` + 绝对截止时间收口），防止外部进程修改或慢命令导致误确认；探测连续失败即自动提前回滚，通过后仍需显式 `uci_confirm` 确认。
+  - LuCI 状态页同步展示 WAN 探测状态与详情（含中英文翻译与 65 项 i18n 校验），并在 GitHub Actions OpenWrt 24.10.8 / 25.12.6 QEMU 实测中新增 Step 5B 校验真实 `reload_config` 摘要一致性。
+- **GitHub 自动更新器与可选 LAN 监听**：
+  - 新增 `openwrt-mcp update [check|apply|status|config]` CLI 与后台定时更新检查（默认 7 天间隔，回滚倒计时期间自动跳过更新），支持 IPK / APK 与裸二进制升级。
+  - 新增 `option allow_lan '1'` 显式开关，允许绑定私有/链路本地局域网 IP（仍拒绝公网与通配符地址并强制 Bearer Token 鉴权）。
+
+### Fixed & Hardened
+
+- 拒绝含凭证（userinfo/`@`）的探测目标并在响应、状态 JSON、日志与审计记录中脱敏目标路径/查询参数与回滚令牌。
+- 快照文件名与确认令牌解耦；`reload_config` 或提交失败时使用独立有界上下文自动恢复快照，避免请求取消中断回滚恢复。
+- 基线探测结束后二次检查 `uci changes`，防止并发外部暂存修改被误提交或误回退。
+
 ## v0.6.0
 
 首个面向原生 OpenWrt 主路由器（重点优化 Intel Celeron J3160 / `x86_64` / 2GB RAM）的自维护版本，涵盖双格式构建发布、原生 LuCI 管理界面、三级权限与高危审批、持久化 UCI 事务回滚与 11 个只读巡检工具。
