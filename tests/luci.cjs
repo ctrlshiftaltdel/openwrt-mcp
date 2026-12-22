@@ -27,7 +27,7 @@ const data = {
 	listen: '127.0.0.1:8730',
 	allow_exec: false,
 	pending_approvals: 2,
-	rollback: { active: true, configs: ['network'], deadline: '2026-12-19T12:05:00Z', remaining_sec: 45 },
+	rollback: { active: true, configs: ['network'], deadline: '2026-12-19T12:05:00Z', remaining_sec: 45, probe_status: 'checking' },
 	resources: { daemon_rss_kb: 12288, daemon_cpu_sec: 0.42, system_mem_total_kb: 2097152, system_mem_available_kb: 1572864, loadavg: ['0.10', '0.08', '0.05'] },
 	update: { auto_update: true, interval: '7d', repo: 'ctrlshiftaltdel/openwrt-mcp', latest_version: '0.7.0', update_available: true, last_check: '2026-12-21T00:00:00Z' },
 	clients: [{ name: '<script>', profile: 'observer', policies: 1, max_per_min: 60, mfa_enrolled: true }],
@@ -54,6 +54,7 @@ for (const write of [false, true]) {
 	assert.ok(rendered.includes('Read-only whitelist'), 'missing read-only whitelist label');
 	assert.ok(rendered.includes('Enrolled'), 'missing MFA status');
 	assert.ok(rendered.includes('45s'), 'missing rollback countdown');
+	assert.ok(rendered.includes('WAN check: checking'), 'missing WAN probe status');
 	assert.ok(rendered.includes('12.0 MB'), 'missing daemon RSS');
 	assert.ok(rendered.includes('DENIED'), 'missing denied audit table');
 	assert.ok(rendered.includes('Enabled (7d)'), 'missing auto-update interval display');

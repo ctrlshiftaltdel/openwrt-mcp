@@ -85,6 +85,8 @@ type rollbackReport struct {
 	Configs      []string `json:"configs"`
 	Deadline     string   `json:"deadline"`
 	RemainingSec int      `json:"remaining_sec"`
+	ProbeStatus  string   `json:"probe_status,omitempty"`
+	ProbeDetail  string   `json:"probe_detail,omitempty"`
 	LastError    string   `json:"last_error,omitempty"`
 }
 
@@ -269,6 +271,7 @@ func reportStatus(configPath, statePath string, auditLines int, asJSON, compact 
 		}
 		if rep.Rollback != nil {
 			rep.Rollback.LastError = ""
+			rep.Rollback.ProbeDetail = ""
 		}
 		if rep.Update != nil {
 			rep.Update.LastError = ""
@@ -304,6 +307,8 @@ func readRollbackReport(statePath string, now time.Time) *rollbackReport {
 		Configs:      p.Configs,
 		Deadline:     p.Deadline.UTC().Format(time.RFC3339),
 		RemainingSec: rem,
+		ProbeStatus:  p.ProbeStatus,
+		ProbeDetail:  p.ProbeDetail,
 		LastError:    p.LastError,
 	}
 }
@@ -481,8 +486,12 @@ func writeStatusText(w io.Writer, r statusReport) error {
 		fmt.Fprintf(w, "auto-update: %s%s\n", upd, extra)
 	}
 	if r.Rollback != nil && r.Rollback.Active {
-		fmt.Fprintf(w, "ROLLBACK ARMED: %s (%ds remaining, deadline %s)\n",
-			strings.Join(r.Rollback.Configs, ", "), r.Rollback.RemainingSec, r.Rollback.Deadline)
+		probe := ""
+		if r.Rollback.ProbeStatus != "" && r.Rollback.ProbeStatus != probeStatusDisabled {
+			probe = fmt.Sprintf(", wan_probe=%s", r.Rollback.ProbeStatus)
+		}
+		fmt.Fprintf(w, "ROLLBACK ARMED: %s (%ds remaining, deadline %s%s)\n",
+			strings.Join(r.Rollback.Configs, ", "), r.Rollback.RemainingSec, r.Rollback.Deadline, probe)
 	}
 	for _, c := range r.Clients {
 		mfa := ""

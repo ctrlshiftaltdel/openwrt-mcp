@@ -142,6 +142,33 @@ if grep -q 'CORRUPTED_BY_TEST' /etc/config/system; then
 fi
 test ! -f /etc/openwrt-mcp/pending.json
 
+echo "=== STEP 5B: REAL OPENWRT RELOAD_CONFIG MD5 VERIFICATION ({series}) ==="
+test -s /var/run/config.md5
+uci set system.@system[0].description='qemu-reload-check'
+uci commit system
+EXPECTED_MD5=$(uci show system 2>/dev/null | md5sum | awk '{{print $1}}')
+ubus call uci reload_config '{{}}'
+MATCHED=0
+i=0
+while [ "$i" -lt 20 ]; do
+  ACTUAL_MD5=$(awk '/\\/system$/{{print $1; exit}}' /var/run/config.md5 2>/dev/null || true)
+  if [ "$ACTUAL_MD5" = "$EXPECTED_MD5" ]; then
+    MATCHED=1
+    break
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+if [ "$MATCHED" -ne 1 ]; then
+  echo "ERROR: /var/run/config.md5 did not match uci show system MD5 (expected=$EXPECTED_MD5 actual=$ACTUAL_MD5)"
+  cat /var/run/config.md5 || true
+  fail
+fi
+uci delete system.@system[0].description
+uci commit system
+ubus call uci reload_config '{{}}'
+sleep 3
+
 echo "=== STEP 6: IDLE RESOURCE METRICS ({series}) ==="
 sleep 3
 PID=$(pidof openwrt-mcp | awk '{{print $1}}')

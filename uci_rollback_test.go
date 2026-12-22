@@ -27,6 +27,9 @@ cmd="$1"
 shift
 case "$cmd" in
   changes)
+    for f in "$CFGDIR"/.staged_*; do
+      [ -f "$f" ] && cat "$f"
+    done
     exit 0
     ;;
   set)
@@ -59,6 +62,17 @@ case "$cmd" in
       rm -f "$CFGDIR/.staged_$cfg"
     fi
     ;;
+  show)
+    cfg="$1"
+    if [ -f "$CFGDIR/.show_$cfg" ]; then
+      cat "$CFGDIR/.show_$cfg"
+    elif [ -f "$CFGDIR/$cfg" ]; then
+      cat "$CFGDIR/$cfg"
+    else
+      echo "uci: Entry not found" >&2
+      exit 1
+    fi
+    ;;
 esac
 `
 	reloadExit := "0"
@@ -68,7 +82,26 @@ esac
 	ubusScript := `#!/bin/sh
 echo "ubus $*" >> "` + logFile + `"
 if [ "$1" = "call" ] && [ "$2" = "uci" ] && [ "$3" = "reload_config" ]; then
-  exit ` + reloadExit + `
+  if [ "` + reloadExit + `" != "0" ]; then
+    exit ` + reloadExit + `
+  fi
+  if [ -n "${OPENWRT_MCP_TEST_MD5FILE:-}" ] && [ -f "${OPENWRT_MCP_TEST_MD5FILE}" ]; then
+    tmp="${OPENWRT_MCP_TEST_MD5FILE}.tmp"
+    : > "$tmp"
+    for f in "` + cfgDir + `"/*; do
+      [ -f "$f" ] || continue
+      name="${f##*/}"
+      if command -v md5sum >/dev/null 2>&1; then
+        sum=$(uci show "$name" 2>/dev/null | md5sum | awk '{print $1}')
+      else
+        sum=$(uci show "$name" 2>/dev/null | md5 -q)
+      fi
+      printf '%s  /var/run/config.check/%s\n' "$sum" "$name" >> "$tmp"
+    done
+    mv "$tmp" "$OPENWRT_MCP_TEST_MD5FILE"
+  fi
+  echo '{}'
+  exit 0
 fi
 echo '{}'
 `
@@ -86,7 +119,7 @@ func newTestUCIServer(t *testing.T) (*Server, string, string) {
 	stateDir := t.TempDir()
 	cfgDir := t.TempDir()
 	cfgFile := filepath.Join(stateDir, "openwrt-mcp.cfg")
-	writeFile(t, cfgFile, "config server\n\toption audit '"+filepath.Join(stateDir, "audit.jsonl")+"'\n")
+	writeFile(t, cfgFile, "config server\n\toption audit '"+filepath.Join(stateDir, "audit.jsonl")+"'\n\toption rollback_probe '0'\n")
 	writeFile(t, filepath.Join(cfgDir, "network"), "original-network\n")
 	writeFile(t, filepath.Join(cfgDir, "dhcp"), "original-dhcp\n")
 	s, err := NewServer(cfgFile, stateDir)

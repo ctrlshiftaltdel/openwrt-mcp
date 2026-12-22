@@ -185,3 +185,15 @@ msgstr "已是最新"
 
 msgid "Last update check"
 msgstr "上次检查更新"
+
+msgid "WAN check: checking"
+msgstr "外网校验：检测中"
+
+msgid "WAN check: passed"
+msgstr "外网校验：已通过"
+
+msgid "WAN check: failed"
+msgstr "外网校验：失败"
+
+msgid "WAN check: skipped (offline)"
+msgstr "外网校验：已跳过（变更前断网）"

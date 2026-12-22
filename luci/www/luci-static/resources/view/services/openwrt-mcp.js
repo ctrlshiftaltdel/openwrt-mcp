@@ -146,7 +146,16 @@ return view.extend({
 
 		if (data.rollback && data.rollback.active) {
 			const rb = data.rollback;
-			const rbText = (rb.configs || []).join(', ') + ' (' + String(rb.remaining_sec || 0) + 's · ' + (rb.deadline || '') + ')';
+			let rbText = (rb.configs || []).join(', ') + ' (' + String(rb.remaining_sec || 0) + 's · ' + (rb.deadline || '') + ')';
+			if (rb.probe_status && rb.probe_status !== 'disabled') {
+				const probeLabels = {
+					checking: _('WAN check: checking'),
+					passed: _('WAN check: passed'),
+					failed: _('WAN check: failed'),
+					skipped_offline: _('WAN check: skipped (offline)')
+				};
+				rbText += ' · ' + (probeLabels[rb.probe_status] || rb.probe_status);
+			}
 			overviewRows.push(kvRow(_('Auto-rollback countdown'), rbText));
 		}
 
