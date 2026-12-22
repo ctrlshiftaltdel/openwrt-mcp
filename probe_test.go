@@ -1875,7 +1875,7 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 		}
 	})
 
-	t.Run("verify_live_matches_bounded_by_remaining_deadline", func(t *testing.T) {
+	t.Run("verify_live_matches_direct_timeout_bounded", func(t *testing.T) {
 		withFastProbeFloor(t)
 		reloadSettleDelay = 0
 		md5File := filepath.Join(t.TempDir(), "config.md5")
@@ -1892,9 +1892,10 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 			t.Fatalf("expected expired deadline rejection, got ok=%v detail=%q", ok, detail)
 		}
 
-		// Slow `uci show` must be canceled by the remaining confirmation window.
+		// Direct process timeout (`exec sleep 5` so no grandchild holds stdout)
+		// must be canceled promptly at the remaining confirmation deadline.
 		binDir := t.TempDir()
-		slowUCI := "#!/bin/sh\nsleep 5\n"
+		slowUCI := "#!/bin/sh\nexec sleep 5\n"
 		if err := os.WriteFile(filepath.Join(binDir, "uci"), []byte(slowUCI), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1906,8 +1907,108 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 		if ok || !strings.Contains(detail, "unable to verify committed config network") {
 			t.Fatalf("expected timeout failure from slow uci show, got ok=%v detail=%q", ok, detail)
 		}
-		if elapsed > time.Second {
+		if elapsed > 600*time.Millisecond {
 			t.Fatalf("VerifyLiveMatches blocked for %s instead of bounding to remaining deadline", elapsed)
+		}
+	})
+
+	t.Run("child_holding_stdout_pipe_rejects_confirm_and_preserves_rollback", func(t *testing.T) {
+		withFastProbeFloor(t)
+		prober := &sequenceProber{
+			results: []ProbeResult{
+				{OK: true, Target: "baidu.com", Latency: 5 * time.Millisecond},
+				{OK: true, Target: "qq.com", Latency: 5 * time.Millisecond},
+			},
+		}
+		s, _, cfgDir := newProbeTestServer(t, prober, "\toption rollback_probe '1'\n")
+		s.mu.Lock()
+		s.config.RollbackProbe.Grace = 40 * time.Millisecond
+		s.config.RollbackProbe.Timeout = 100 * time.Millisecond
+		s.config.RollbackProbe.Interval = 20 * time.Millisecond
+		s.config.RollbackProbe.Retries = 1
+		s.mu.Unlock()
+
+		logFile := filepath.Join(t.TempDir(), "ops.log")
+		installFakeUCIBin(t, cfgDir, logFile, "", "", false)
+
+		if _, _, err := s.uciApply(context.Background(), "ops", "appr-child-pipe", uciApplyIn{
+			Changes: []UCIChange{{Config: "network", Section: "wan", Option: "proto", Value: "dhcp"}},
+			Timeout: 1,
+		}); err != nil {
+			t.Fatalf("uciApply: %v", err)
+		}
+		s.mu.RLock()
+		var tok, snap string
+		for k, p := range s.pending {
+			tok = k
+			snap = p.Snapshot
+		}
+		s.mu.RUnlock()
+
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			p, ok := s.pending[tok]
+			return ok && p.ProbeStatus == probeStatusPassed
+		})
+
+		// Replace `uci` with a wrapper whose `show` subcommand prints the exact
+		// matching config and exits 0, while a background child keeps stdout open
+		// for 2s (longer than the 1s rollback deadline). WaitDelay must reject the
+		// result promptly, preserve the snapshot, and let rollback restore network.
+		binDir := t.TempDir()
+		pipeHoldUCI := `#!/bin/sh
+CFGDIR="` + cfgDir + `"
+cmd="$1"; shift
+case "$cmd" in
+  show)
+    cat "$CFGDIR/$1"
+    sleep 2 &
+    exit 0
+    ;;
+  revert)
+    rm -f "$CFGDIR/.staged_$1"
+    exit 0
+    ;;
+esac
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(binDir, "uci"), []byte(pipeHoldUCI), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origPath := os.Getenv("PATH")
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+origPath)
+
+		started := time.Now()
+		_, _, err := s.uciConfirm(context.Background(), "ops", tok)
+		elapsed := time.Since(started)
+		// Restore PATH before rollback runs fake ubus -> uci show.
+		t.Setenv("PATH", origPath)
+
+		if err == nil || !strings.Contains(err.Error(), "no longer matches") {
+			t.Fatalf("expected confirm rejection when child holds stdout pipe open, got: %v", err)
+		}
+		if elapsed > 800*time.Millisecond {
+			t.Fatalf("uciConfirm blocked for %s waiting on leaked stdout pipe", elapsed)
+		}
+		if _, statErr := os.Stat(snap); statErr != nil {
+			t.Fatalf("snapshot must be preserved when confirm is rejected: %v", statErr)
+		}
+		s.mu.RLock()
+		_, stillPending := s.pending[tok]
+		s.mu.RUnlock()
+		if !stillPending {
+			t.Fatal("pending apply must remain armed after rejected confirm")
+		}
+
+		// Rollback timer fires and restores original network.
+		waitForCondition(t, 2*time.Second, func() bool {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return len(s.pending) == 0
+		})
+		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
+			t.Fatalf("expected rollback to restore original network, got: %q", got)
 		}
 	})
 }

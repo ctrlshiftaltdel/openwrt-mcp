@@ -906,6 +906,10 @@ func (s *Server) uciConfirm(ctx context.Context, client, token string) (string, 
 		s.mu.Unlock()
 		return "", "", fmt.Errorf("no pending apply with token %q (it may have already rolled back)", token)
 	}
+	if probeStatus == probeStatusPassed && !time.Now().Before(p.Deadline) {
+		s.mu.Unlock()
+		return "", "", fmt.Errorf("cannot confirm: rollback confirmation window expired; rollback remains armed")
+	}
 	if p.timer != nil {
 		p.timer.Stop()
 	}

@@ -43,6 +43,7 @@ const (
 	maxRollbackProbeRetries      = 10
 	defaultProbeTCPPort          = "443"
 	defaultConfigMD5Path         = "/var/run/config.md5"
+	uciShowWaitDelay             = 100 * time.Millisecond
 )
 
 // Overridable in unit tests so fast tests do not sleep for real seconds while
@@ -565,14 +566,14 @@ func (rs *ReloadState) VerifyLiveMatches(ctx context.Context, now, deadline time
 	if applied, detail := rs.Applied(now); !applied {
 		return false, detail
 	}
-	rem := deadline.Sub(now)
-	if rem <= 0 {
+	if !now.Before(deadline) {
 		return false, "rollback confirmation window expired"
 	}
-	if rem > defaultCmdTimeout {
-		rem = defaultCmdTimeout
+	hardDeadline := deadline
+	if capDeadline := now.Add(defaultCmdTimeout); capDeadline.Before(hardDeadline) {
+		hardDeadline = capDeadline
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, rem)
+	checkCtx, cancel := context.WithDeadline(ctx, hardDeadline)
 	defer cancel()
 
 	names := make([]string, 0, len(rs.ExpectedMD5s))
@@ -589,6 +590,9 @@ func (rs *ReloadState) VerifyLiveMatches(ctx context.Context, now, deadline time
 			return false, fmt.Sprintf("committed config %s changed after WAN verification", name)
 		}
 	}
+	if !time.Now().Before(deadline) {
+		return false, "rollback confirmation window expired"
+	}
 	return true, ""
 }
 
@@ -596,7 +600,8 @@ func (rs *ReloadState) VerifyLiveMatches(ctx context.Context, now, deadline time
 // matching OpenWrt's /sbin/reload_config (/var/run/config.check/<name>).
 // Stdout is streamed directly into the hash with stderr discarded so output is
 // never truncated, stderr never contaminates the digest, and plaintext config
-// values are never buffered or logged.
+// values are never buffered or logged. WaitDelay is bounded so a child process
+// inheriting stdout cannot hold Run open past the deadline or after exit.
 func uciShowMD5Hex(ctx context.Context, configName string) (string, error) {
 	if configName == "" || strings.ContainsAny(configName, "/.\x00 \t\r\n") {
 		return "", fmt.Errorf("invalid UCI config name")
@@ -604,10 +609,14 @@ func uciShowMD5Hex(ctx context.Context, configName string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, "uci", "show", configName)
+	cmd.WaitDelay = uciShowWaitDelay
 	h := md5.New()
 	cmd.Stdout = h
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) {
+			return "", fmt.Errorf("uci show %s output pipe did not close cleanly", configName)
+		}
 		if cmdCtx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("uci show %s timed out", configName)
 		}
