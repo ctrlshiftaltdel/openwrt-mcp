@@ -813,11 +813,7 @@ echo '{}'
 			writeFile(t, md5File, md5HexString(showNewUCI)+"  /var/run/config.check/network\n")
 
 			if tc.breakAfter {
-				waitForCondition(t, 2*time.Second, func() bool {
-					s.mu.RLock()
-					defer s.mu.RUnlock()
-					return len(s.pending) == 0
-				})
+				waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 				if got := readFile(t, filepath.Join(cfgDir, "network")); got != rawOldUCI {
 					t.Fatalf("expected rollback after delayed outage, got: %q", got)
 				}
@@ -977,11 +973,7 @@ esac
 			t.Fatalf("partial reload verification failure must block confirm, got: %v", err)
 		}
 
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 			t.Fatalf("network not rolled back: %q", got)
 		}
@@ -1120,11 +1112,7 @@ func TestUCIReloadStateDriftDisappearAndReStabilize(t *testing.T) {
 		if _, _, err := s.uciConfirm(context.Background(), "ops", tok); err == nil || !strings.Contains(err.Error(), "still in progress") {
 			t.Fatalf("reverted config.md5 must block confirm, got: %v", err)
 		}
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 			t.Fatalf("expected rollback after config.md5 reverted, got: %q", got)
 		}
@@ -1390,11 +1378,7 @@ func TestUCIProbeParallelGraceAndDynamicRetryBudget(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		writeFile(t, md5File, md5HexString(readFile(t, filepath.Join(cfgDir, "network")))+"  /var/run/config.check/network\n")
 
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if prober.Calls() != 1 {
 			t.Fatalf("expected only baseline probe when post-reload budget is exhausted, got %d calls", prober.Calls())
 		}
@@ -1642,11 +1626,7 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 		}
 
 		// Rollback timer fires and restores original network.
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 			t.Fatalf("expected rollback to restore original network, got: %q", got)
 		}
@@ -1701,11 +1681,7 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 			t.Fatalf("snapshot must be preserved when config.md5 disappears: %v", statErr)
 		}
 
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 			t.Fatalf("expected rollback to restore original network, got: %q", got)
 		}
@@ -1865,11 +1841,7 @@ func TestUCIConfirmReverifiesReloadStateAfterProbePassed(t *testing.T) {
 		}
 
 		// Rollback timer fires and restores original network.
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 			t.Fatalf("expected rollback to restore original network, got: %q", got)
 		}
@@ -2002,11 +1974,7 @@ exit 0
 		}
 
 		// Rollback timer fires and restores original network.
-		waitForCondition(t, 2*time.Second, func() bool {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return len(s.pending) == 0
-		})
+		waitForRollbackAudit(t, s, s.statePath, "", "rolled back", 2*time.Second)
 		if got := readFile(t, filepath.Join(cfgDir, "network")); got != "original-network\n" {
 			t.Fatalf("expected rollback to restore original network, got: %q", got)
 		}
